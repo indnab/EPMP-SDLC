@@ -35,6 +35,8 @@ export const INTAKE_FIELDS: IntakeField[] = [
   { key: 'trial_status', label: 'Trial Status', source: 'System (EPMP)', display: true, system: true, remarks: 'As per the current trial status', filter: false, primary: true },
   { key: 'part_number', label: 'Part Number', source: 'Enovia', display: true, core: 'partNo', filter: true, primary: false, required: true },
   { key: 'part_name', label: 'Part Name', source: 'Enovia', display: true, core: 'partName', filter: true, primary: false, required: true },
+  { key: 'main_part_number', label: 'Main Part Number', source: 'Enovia', display: true, remarks: 'The main part this part belongs to (the part itself when it is the main part)', filter: true, primary: false },
+  { key: 'bundling_part_number', label: 'Bundling Part Number', source: 'Enovia', display: true, remarks: 'The bundle the part is supplied in, with the main part', filter: true, primary: false },
   { key: 'vendor_no', label: 'Vendor No', source: 'Enovia', display: true, core: 'vendorCode', filter: true, primary: false },
   { key: 'vendor_name', label: 'Vendor Name', source: 'SAP', display: true, core: 'vendorName', filter: true, primary: false, required: true },
   { key: 'plant', label: 'Plant', source: 'SAP', display: true, filter: true, primary: false },
@@ -61,10 +63,10 @@ export const INTAKE_FIELDS: IntakeField[] = [
   { key: 'changed_at', label: 'Changed At', source: 'SAP', display: true, system: true, type: 'time', remarks: 'Time of last action', filter: false, primary: false }
 ]
 
-/** Trial the part is in today: the first milestone (PP, MPP, Pilot, SOP) whose MRD has not passed, else "Completed". */
+/** Trial the part is in today: the first milestone (PP, MPP, SOP) whose MRD has not passed, else "Completed". */
 export function trialStatusFor(mrds: Record<string, string> | undefined, today: string): string {
   if (!mrds) return '—'
-  for (const m of ['PP', 'MPP', 'Pilot', 'SOP']) {
+  for (const m of ['PP', 'MPP', 'SOP']) {
     const d = mrds[m]
     if (d && d >= today) return m
   }
@@ -76,6 +78,9 @@ export function sampleIntakeAttrs(partNo: string, i: number): Record<string, str
   const h = Array.from(partNo).reduce((n, c) => n + c.charCodeAt(0), 0) + i
   const pick = (a: string[]) => a[h % a.length]
   return {
+    // A part is its own main part unless the feed bundles it with another (set per part by the sample data).
+    main_part_number: partNo,
+    bundling_part_number: '',
     part_category: pick(['A', 'AR', 'A/AR', 'G', 'F']),
     model_variant: pick(['Domestic', 'Export', 'Domestic + Export']),
     fuel_type: pick(['Petrol', 'CNG', 'Petrol+CNG']),

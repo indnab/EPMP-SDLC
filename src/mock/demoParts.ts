@@ -1,10 +1,9 @@
 /**
- * TEMPORARY authoring aid: builds sample parts + sample entries from the CURRENT activity definitions, so the
- * owner can keep editing activity fields and re-populate parts that show the updated fields.
- * Used by the "Load sample parts" button (AppLayout). Remove together with that button.
+ * Sample parts + their activity entries, built from the activity definitions. The app starts with them
+ * (qaStore's initial state) and "Reset demo data" brings them back.
  */
 import { staffIdOf } from '../domain/people'
-import { makeEntryId } from '../domain'
+import { makeEntryId, plannedDateOwner } from '../domain'
 import { deriveTechnicalCategory } from '../domain/timelineCatalog'
 import type {
   Action,
@@ -21,8 +20,10 @@ import type {
   PartRelease,
   TemplateRow
 } from '../domain'
-import { addDays, getFilteredData, evaluateCalculatedFields, evaluateConditionalRules, getMilestoneMrd, rowsFromActivityTable, rowsFromCount } from '../engine'
+import { addDays, followsMainPart, getFilteredData, resolveInstanceDates, evaluateCalculatedFields, evaluateConditionalRules, getMilestoneMrd, rowsFromActivityTable, rowsFromCount } from '../engine'
 import { subTypeMrdKey } from '../domain/timelineCatalog'
+import { rowsToStart, ruleExtra, stampSubmittedCells } from '../engine/rules'
+import { newRowFor } from '../engine/rowReview'
 import { sapTier2Rows } from './index'
 import { sampleIntakeAttrs } from './partIntakeFields'
 
@@ -39,18 +40,127 @@ interface DemoPartSeed {
   type: 'NewPart' | 'ECN'
   /** 'ack' = released + acknowledged, 'wait' = released, awaiting acknowledgement, 'none' = not released. */
   release: 'ack' | 'wait' | 'none'
+  /** Just arrived and not released yet: only the PIC's own activities have been started (the vendor can't see it). */
+  fresh?: boolean
+  /** Bundled part: its main part number (same part name; the main part's data applies to it). */
+  main?: string
+  /** Sample data only for these activities (e.g. the Process audit examples); the part's other activities are not started. */
+  only?: string[]
 }
 
-const DEMO_PARTS: DemoPartSeed[] = [
+// Every sample part is Minda's (V1001), the vendor the Vendor persona stands for, so the vendor sees all the examples.
+const DEMO_PARTS_BASE: DemoPartSeed[] = [
+
   { partNo: '31100-M74LD0', partName: 'Headlamp Assy LH', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Lighting', pic: 'Rahul Verma', type: 'NewPart', release: 'ack' },
   { partNo: '31100-M74LD1', partName: 'Headlamp Assy RH', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Lighting', pic: 'Rahul Verma', type: 'ECN', release: 'ack' },
-  { partNo: '71811-M82P00', partName: 'Front Bumper Panel', model: 'Brezza', vendorName: 'Subros Limited', vendorCode: 'V1004', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
-  { partNo: '71811-M82P01', partName: 'Rear Bumper Panel', model: 'Brezza', vendorName: 'Subros Limited', vendorCode: 'V1004', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'wait' },
+  { partNo: '71811-M82P00', partName: 'Front Bumper Panel', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '71811-M82P01', partName: 'Rear Bumper Panel', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'wait' },
   { partNo: '35520-M68P00', partName: 'Door Wiring Harness', model: 'Baleno', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
-  { partNo: '84701-M55R10', partName: 'Piston Pin', model: 'Dzire', vendorName: 'Bosch India', vendorCode: 'V1003', department: 'Engine', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
-  { partNo: '95100-M82P10', partName: 'Instrument Cluster Trim', model: 'Fronx', vendorName: 'Denso India', vendorCode: 'V1002', department: 'Interior', pic: 'Anita Desai', type: 'ECN', release: 'ack' },
-  { partNo: '39100-M74F00', partName: 'Door Weatherstrip', model: 'Grand Vitara', vendorName: 'Sanden Vikas', vendorCode: 'V1005', department: 'Body', pic: 'Rahul Verma', type: 'NewPart', release: 'none' }
+  { partNo: '84701-M55R10', partName: 'Piston Pin', model: 'Dzire', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Engine', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '95100-M82P10', partName: 'Instrument Cluster Trim', model: 'Fronx', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Anita Desai', type: 'ECN', release: 'ack' },
+  { partNo: '39100-M74F00', partName: 'Door Weatherstrip', model: 'Grand Vitara', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Rahul Verma', type: 'NewPart', release: 'none' },
+  // Pending release: new parts the PIC still has to review and release to the vendor.
+  { partNo: '35650-M74T00', partName: 'Rear Combination Lamp LH', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Lighting', pic: 'Rahul Verma', type: 'NewPart', release: 'none', fresh: true },
+  { partNo: '36010-M55R20', partName: 'Fog Lamp Wiring Harness', model: 'Dzire', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Rahul Verma', type: 'ECN', release: 'none', fresh: true },
+  { partNo: '84701-M82P20', partName: 'Door Mirror Assy RH', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'none', fresh: true },
+  { partNo: '15100-M68P30', partName: 'Fuel Pump Module', model: 'Baleno', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Engine', pic: 'Suresh Nair', type: 'NewPart', release: 'none', fresh: true },
+  { partNo: '73800-M82P40', partName: 'Glove Box Assy', model: 'Fronx', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Anita Desai', type: 'ECN', release: 'none', fresh: true },
+  // Acknowledged parts whose vendor plan has dates outside the planned window ("Vendor Plan Received for Review").
+  { partNo: '31100-M74LD2', partName: 'Headlamp Levelling Unit', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Lighting', pic: 'Rahul Verma', type: 'NewPart', release: 'ack' },
+  { partNo: '71811-M82P02', partName: 'Side Cladding LH', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '35520-M68P01', partName: 'Roof Wiring Harness', model: 'Baleno', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '84701-M55R11', partName: 'Connecting Rod Bolt', model: 'Dzire', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Engine', pic: 'Suresh Nair', type: 'ECN', release: 'ack' },
+  { partNo: '95100-M82P11', partName: 'Centre Console Panel', model: 'Fronx', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '39100-M74F01', partName: 'Door Sill Plate', model: 'Grand Vitara', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Rahul Verma', type: 'NewPart', release: 'ack' },
+  // Acknowledged parts whose PPVT confirmation is under way and on time (Upcoming): see PPVT_SAMPLES.
+  { partNo: '38500-M74K00', partName: 'Horn Assy High', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '35910-M74K10', partName: 'Tail Lamp Wiring Harness', model: 'Swift', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '82810-M82P30', partName: 'Outer Door Handle FR', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '72330-M82P50', partName: 'Front Fender Liner RH', model: 'Brezza', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Body', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '17400-M55R30', partName: 'Fuel Filter Assy', model: 'Dzire', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Engine', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '12611-M55R40', partName: 'Timing Chain Guide', model: 'Dzire', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Engine', pic: 'Suresh Nair', type: 'ECN', release: 'ack' },
+  { partNo: '74410-M82P40', partName: 'AC Centre Vent Louvre', model: 'Fronx', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '74820-M82P60', partName: 'Cup Holder Assy', model: 'Fronx', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Anita Desai', type: 'NewPart', release: 'ack' },
+  { partNo: '36620-M68P40', partName: 'Engine Room Harness', model: 'Baleno', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Electrical', pic: 'Suresh Nair', type: 'NewPart', release: 'ack' },
+  { partNo: '75111-M68P50', partName: 'Floor Mat Retainer Clip', model: 'Baleno', vendorName: 'Minda Industries', vendorCode: 'V1001', department: 'Interior', pic: 'Rahul Verma', type: 'NewPart', release: 'ack' }
 ]
+/** Bundled parts of a main part in DEMO_PARTS_BASE: copies of it with their own part numbers. */
+function bundle(main: string, partNos: string[]): DemoPartSeed[] {
+  const m = DEMO_PARTS_BASE.find((p) => p.partNo === main)!
+  return partNos.map((partNo) => ({ ...m, partNo, main }))
+}
+/** Parts for the Process audit examples (Minda, NP1, released and acknowledged). */
+const PA_PART_LIST: [string, string, string, string, string][] = [
+  ['82110-M74A10', 'Door Trim Panel FR LH', 'Swift', 'Interior', 'Rahul Verma'],
+  ['82120-M74A10', 'Door Trim Panel FR RH', 'Swift', 'Interior', 'Rahul Verma'],
+  ['37980-M74A20', 'Wiper Motor Assy FR', 'Swift', 'Electrical', 'Rahul Verma'],
+  ['35810-M74A30', 'Tail Lamp Assy LH', 'Swift', 'Lighting', 'Rahul Verma'],
+  ['84540-M74A40', 'Inner Mirror Assy', 'Swift', 'Interior', 'Rahul Verma'],
+  ['75410-M74A50', 'Glove Box Lid', 'Swift', 'Interior', 'Rahul Verma'],
+  ['37210-M74A60', 'Horn Assy Low', 'Swift', 'Electrical', 'Rahul Verma'],
+  ['72110-M82B10', 'Front Grille Upper', 'Brezza', 'Body', 'Anita Desai'],
+  ['72120-M82B20', 'Front Grille Lower', 'Brezza', 'Body', 'Anita Desai'],
+  ['77210-M82B30', 'Roof Rail LH', 'Brezza', 'Body', 'Anita Desai'],
+  ['77220-M82B30', 'Roof Rail RH', 'Brezza', 'Body', 'Anita Desai'],
+  ['83910-M82B40', 'Door Weatherstrip FR LH', 'Brezza', 'Body', 'Anita Desai'],
+  ['74310-M82B50', 'Centre Armrest Assy', 'Brezza', 'Interior', 'Anita Desai'],
+  ['13780-M68C10', 'Air Cleaner Assy', 'Baleno', 'Engine', 'Suresh Nair'],
+  ['15410-M68C20', 'Fuel Tank Strap', 'Baleno', 'Engine', 'Suresh Nair'],
+  ['17710-M68C30', 'Radiator Hose Upper', 'Baleno', 'Engine', 'Suresh Nair'],
+  ['33920-M68C40', 'Ignition Coil Assy', 'Baleno', 'Electrical', 'Suresh Nair'],
+  ['09180-M55D10', 'Oil Seal Crank Front', 'Dzire', 'Engine', 'Suresh Nair'],
+  ['11560-M55D20', 'Timing Chain Tensioner', 'Dzire', 'Engine', 'Suresh Nair'],
+  ['36670-M55D30', 'Battery Cable Assy', 'Dzire', 'Electrical', 'Suresh Nair']
+]
+const PA_PARTS: DemoPartSeed[] = PA_PART_LIST.map(([partNo, partName, model, department, pic], i) => ({
+  partNo, partName, model, vendorName: 'Minda Industries', vendorCode: 'V1001', department, pic, type: i % 4 === 3 ? 'ECN' : 'NewPart', release: 'ack', only: ['mpp-5']
+}))
+// 10 more OTOP status examples, all with the vendor (Vendor submit), each at a different step: see OTOP_VENDOR_SAMPLES.
+const OTOP_PART_LIST: [string, string, string, string, string][] = [
+  ['84210-M74E10', 'Combination Switch Assy', 'Swift', 'Electrical', 'Rahul Verma'],
+  ['84220-M74E20', 'Hazard Switch', 'Swift', 'Electrical', 'Rahul Verma'],
+  ['71410-M74E30', 'Front Bumper Bracket LH', 'Swift', 'Body', 'Rahul Verma'],
+  ['36110-M82E10', 'Wiring Harness Floor', 'Brezza', 'Electrical', 'Anita Desai'],
+  ['36120-M82E20', 'Wiring Harness Roof', 'Brezza', 'Electrical', 'Anita Desai'],
+  ['72510-M82E30', 'Fender Liner FR LH', 'Brezza', 'Body', 'Anita Desai'],
+  ['13240-M55E10', 'Throttle Body Assy', 'Dzire', 'Engine', 'Suresh Nair'],
+  ['16510-M55E20', 'Fuel Pump Bracket', 'Dzire', 'Engine', 'Suresh Nair'],
+  ['38610-M62E10', 'Wiper Blade FR RH', 'Fronx', 'Electrical', 'Rahul Verma'],
+  ['38620-M62E20', 'Washer Tank Assy', 'Fronx', 'Electrical', 'Rahul Verma']
+]
+const OTOP_PARTS: DemoPartSeed[] = OTOP_PART_LIST.map(([partNo, partName, model, department, pic], i) => ({
+  partNo, partName, model, vendorName: 'Minda Industries', vendorCode: 'V1001', department, pic, type: i % 5 === 4 ? 'ECN' : 'NewPart', release: 'ack', only: ['mpp-1']
+}))
+// 40 more parts that run every activity, each at a different step in each one (with the vendor, with the PIC, with
+// the SIC, closed), so every activity has about 10 or more examples at each step of its flow: see STAGE_INDEX.
+const STAGE_NAMES = ['Door Handle Outer FR', 'Door Handle Outer RR', 'Seat Belt Buckle', 'Sun Visor LH', 'Sun Visor RH', 'Roof Lining', 'Parcel Tray', 'Boot Lid Garnish', 'Fog Lamp LH', 'Fog Lamp RH',
+  'Indicator Side Repeater', 'High Mount Stop Lamp', 'Ignition Switch', 'Power Window Switch', 'Speed Sensor', 'Oxygen Sensor', 'Coolant Reservoir', 'Engine Mount RH', 'Engine Mount LH', 'Timing Belt Cover',
+  'Air Intake Duct', 'Oil Filter Bracket', 'Front Wheel Arch Liner', 'Rear Wheel Arch Liner', 'Cowl Top Panel', 'Bonnet Hinge LH', 'Bonnet Hinge RH', 'Tailgate Strut', 'Fuel Filler Lid', 'Mud Flap FR',
+  'Dashboard Vent Centre', 'Gear Shift Knob', 'Steering Column Cover', 'Glove Box Latch', 'Cup Holder Rear', 'Door Pocket Liner', 'AC Control Panel', 'USB Charger Socket', 'Reverse Parking Sensor', 'Horn Assy High']
+const STAGE_DEPTS = ['Lighting', 'Body', 'Electrical', 'Engine', 'Interior']
+const STAGE_MODELS: [string, string][] = [['Swift', 'Rahul Verma'], ['Brezza', 'Anita Desai'], ['Baleno', 'Suresh Nair'], ['Dzire', 'Suresh Nair'], ['Fronx', 'Anita Desai']]
+const STAGE_PARTS: DemoPartSeed[] = STAGE_NAMES.map((partName, k) => {
+  const [model, pic] = STAGE_MODELS[k % STAGE_MODELS.length]
+  return { partNo: `${40100 + k * 211}-M9S${String(k + 1).padStart(2, '0')}`, partName, model, vendorName: 'Minda Industries', vendorCode: 'V1001', department: STAGE_DEPTS[(k * 3) % STAGE_DEPTS.length], pic, type: k % 6 === 5 ? 'ECN' : 'NewPart', release: 'ack' }
+})
+/** A stage part's position (0–39): it decides the part's step in each activity. */
+const STAGE_INDEX = new Map(STAGE_PARTS.map((p, k) => [p.partNo, k]))
+const DEMO_PARTS: DemoPartSeed[] = [
+  ...DEMO_PARTS_BASE,
+  // Bundling: colour / variant part numbers bundled with a main part. Same part name, vendor, PIC and model as the main
+  // part; the main part's data applies to them, so each activity is worked once (one of them has its own data).
+  ...bundle('31100-M74LD0', ['31100-M74LD0-ZCD', '31100-M74LD0-ZJ3']),
+  ...bundle('71811-M82P00', ['71811-M82P00-ZNC', '71811-M82P00-ZQN', '71811-M82P00-ZMV']),
+  ...bundle('84701-M55R10', ['84701-M55R10-A01']),
+  // 20 more Process audit examples, all with the PIC (PIC data entry): see PROCESS_AUDIT_SAMPLES.
+  ...PA_PARTS,
+  // 10 more OTOP status examples, all with the vendor (Vendor submit): see OTOP_VENDOR_SAMPLES.
+  ...OTOP_PARTS,
+  // 40 parts spread over every step of every activity: see STAGE_INDEX.
+  ...STAGE_PARTS,
+]
+/** The bundled part in the sample that has its own data for one activity (the rest follow their main part). */
+const OWN_DATA_PART = '71811-M82P00-ZQN'
 
 /** A plausible value for one field. `n` varies the pick between parts/fields so the lists look mixed. */
 function sampleValue(field: FieldDefinition, n: number, mrd: string, partNo: string): any {
@@ -130,34 +240,67 @@ export function buildDemoData(
       type: p.type,
       // Part numbers come from ENOVIA; some arrive through the SAP feed, so the sample mixes both.
       origin: idx % 3 === 0 ? 'SAP' : 'ENOVIA',
-      attrs: { ...sampleIntakeAttrs(p.partNo, idx), qa_pic_staff_id: staffIdOf(p.pic) }
+      attrs: { ...sampleIntakeAttrs(p.partNo, idx), qa_pic_staff_id: staffIdOf(p.pic) },
+      // Arrival in EPMP: the new (not released) parts came in 2–15 days ago, the rest well before.
+      receivedAt: p.fresh ? addDays('2026-10-15', -[12, 3, 9, 2, 15][Math.max(0, idx - 8) % 5]) : addDays('2026-09-20', -(idx % 4))
     }
     return { ...rec, technicalCategory: deriveTechnicalCategory(rec) }
   })
+  // Bundling: a bundled part carries its main part's attributes, with the main part number and a shared bundle number
+  // (also set on the main part).
+  for (const seed of DEMO_PARTS) {
+    if (!seed.main) continue
+    const main = parts.find((x) => x.partNo === seed.main)
+    const p = parts.find((x) => x.partNo === seed.partNo)
+    if (!main || !p) continue
+    const bundleNo = `BND-${seed.main}`
+    main.attrs = { ...main.attrs, bundling_part_number: bundleNo }
+    p.attrs = { ...main.attrs, main_part_number: seed.main, bundling_part_number: bundleNo }
+    p.receivedAt = main.receivedAt
+  }
   const partReleases: PartRelease[] = []
   const partAcks: PartAck[] = []
-  DEMO_PARTS.forEach((p) => {
+  DEMO_PARTS.forEach((p, i) => {
     if (p.release === 'none') return
-    partReleases.push({ id: `rel-${p.partNo}`, partNo: p.partNo, released: true, by: p.pic, byRole: 'PIC', at: '2026-10-04T10:00:00Z' })
+    // A bundled part is released and acknowledged with its main part.
+    const idx = p.main ? DEMO_PARTS.findIndex((x) => x.partNo === p.main) : i
+    // Acknowledged on different days, so some vendors are inside their 15-day planning time and some past it.
+    const ackOn = addDays('2026-10-05', -((idx * 5) % 18))
+    partReleases.push({ id: `rel-${p.partNo}`, partNo: p.partNo, released: true, by: p.pic, byRole: 'PIC', at: `${addDays(ackOn, -1)}T10:00:00Z` })
     if (p.release === 'ack') {
-      partAcks.push({ id: `ack-${p.partNo}`, partNo: p.partNo, status: 'Acknowledged', by: p.vendorName, byRole: 'Vendor', at: '2026-10-05T09:00:00Z' })
+      partAcks.push({ id: `ack-${p.partNo}`, partNo: p.partNo, status: 'Acknowledged', by: p.vendorName, byRole: 'Vendor', at: `${ackOn}T09:00:00Z` })
     }
   })
 
   const entries: ActivityEntry[] = []
   const actById = new Map(activities.map((a) => [a.id, a]))
   parts.forEach((part, pi) => {
+    // Bundled parts have no entries of their own: they show their main part's.
+    if (DEMO_PARTS[pi].main) return
     const model = models.find((m) => m.name === part.model)
     templateRows
       .filter((r) => r.section === part.section)
       .forEach((row, ri) => {
         const def = actById.get(row.activityId)
         if (!def) return
+        // A part seeded for some activities only (e.g. the Process audit examples): the rest are not started.
+        if (DEMO_PARTS[pi].only && !DEMO_PARTS[pi].only!.includes(row.activityId)) return
         // Scenario cycles so every part shows a mix of states.
-        const scenario = (pi + ri) % 5 // 0 approved, 1 submitted, 2 sent back, 3 draft, 4 untouched
+        let scenario = (pi + ri) % 5 // 0 approved, 1 submitted, 2 sent back, 3 draft, 4 untouched
+        // A stage part: with the filler (draft / sent back), with the PIC, or closed, in turn across the parts.
+        const sk = STAGE_INDEX.get(part.partNo)
+        if (sk !== undefined) {
+          // PPVT and Process audit have their own examples (seedStageCustom).
+          if (row.activityId === 'sop-15d' || row.activityId === 'mpp-5') return
+          const steps = def.flow.steps.length
+          const turn = (sk + ri) % (steps > 1 ? 3 : 2)
+          scenario = steps > 1 ? (turn === 0 ? (sk % 2 ? 2 : 3) : turn === 1 ? 1 : 0) : (turn === 0 ? 3 : 0)
+        }
         if (scenario === 4) return
         const mrd = getMilestoneMrd(model, row.subType ? subTypeMrdKey(row.milestoneId, row.subType) : row.milestoneId) ?? '2026-10-24'
         const vendorFlow = def.flow.steps.length > 1
+        // Not released yet: the vendor has done nothing; the PIC's own activities are only started (draft).
+        if (DEMO_PARTS[pi].fresh && (vendorFlow || scenario !== 3)) return
         let values: Record<string, any> = {}
         def.fields.forEach((f, fi) => {
           if (f.dataOnly) return // fed by the system, not entered
@@ -184,7 +327,7 @@ export function buildDemoData(
             incoming = rowsFromCount(srcRows, d)
           } else {
             const src = entries.find((e) => e.activityId === d.activityId && e.partNo === part.partNo)?.values[d.fieldKey]
-            incoming = rowsFromActivityTable(src, d.where, ['code', 'name'])
+            incoming = rowsFromActivityTable(src, d.where, { code: 'code', name: 'name' })
           }
           values[f.key] = incoming.map((r, i) => ({ ...(sample[i % Math.max(sample.length, 1)] ?? {}), ...r }))
         }
@@ -210,7 +353,8 @@ export function buildDemoData(
         // Drop values of hidden fields; repeat because hiding one field can hide fields that depend on it.
         for (let pass = 0; pass < 4; pass++) {
           const cond = evaluateConditionalRules(def.fields, values)
-          const hidden = def.fields.filter((f) => cond[f.key] && !cond[f.key].visible && f.key in values)
+          // Only entered values a rule hides (calculated and "not on the form" fields stay: other rules read them).
+      const hidden = def.fields.filter((f) => cond[f.key] && !cond[f.key].visible && f.key in values && !f.hiddenFromForm && f.source !== 'calculated')
           if (hidden.length === 0) break
           for (const f of hidden) delete values[f.key]
         }
@@ -221,8 +365,10 @@ export function buildDemoData(
         if (scenario === 0) {
           validationState = 'Approved'
           step = def.flow.steps.length - 1
-          if (vendorFlow) history.push({ timestamp: '2026-10-08T10:00:00Z', persona: 'Vendor', action: 'Submitted' })
-          history.push({ timestamp: '2026-10-09T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Approved' })
+          // Spread the completion dates over the past weeks (so progress-over-time charts have a shape).
+          const done = addDays('2026-10-14', -(((pi * 7 + ri * 3) % 28) + 1))
+          if (vendorFlow) history.push({ timestamp: `${addDays(done, -2)}T10:00:00Z`, persona: 'Vendor', action: 'Submitted' })
+          history.push({ timestamp: `${done}T10:00:00Z`, persona: 'PIC', actorName: part.pic, action: 'Approved' })
         } else if (scenario === 1 && vendorFlow) {
           validationState = 'Submitted'
           step = 1
@@ -262,8 +408,592 @@ export function buildDemoData(
   })
 
   const delayReasons = seedExceptions(entries, parts)
+  // Vendor planning samples: one part fully planned (approved), one part half planned with dates outside the window
+  // waiting for the PIC and one sent back.
+  const REMARKS = ['Tool modification at sub-supplier', 'Raw material delay (import)', 'Die trial rescheduled', 'Sub-supplier capacity constraint', 'Drawing revision under discussion']
+  const planPart = (partNo: string, mode: 'full' | 'partial' | 'review', nth = 0) => {
+    const part = parts.find((p) => p.partNo === partNo)
+    const model = models.find((m) => m.name === part?.model)
+    if (!part) return
+    let k = 0
+    for (const row of templateRows) {
+      if (row.section !== part.section) continue
+      const def = actById.get(row.activityId)
+      if (!def || plannedDateOwner(def) !== 'Vendor') continue
+      // Every vendor activity of the part is planned, so create the entry where none exists yet.
+      const id = makeEntryId(row.id, partNo)
+      let e = entries.find((x) => x.id === id)
+      if (e?.notApplicable) continue
+      if (!e) {
+        e = { id, templateRowId: row.id, activityId: row.activityId, partNo, values: {}, validationState: 'Draft', currentStepIndex: 0, history: [], updatedAt: NOW, updatedBy: 'Vendor' } as ActivityEntry
+        entries.push(e)
+      }
+      const w = resolveInstanceDates(row, model, def, part)
+      if (w.status !== 'resolved') continue
+      k++
+      // A vendor submits a part's whole plan in one go, so every activity of these parts is planned.
+      // Planned after the part's acknowledgement (latest sample ack: 5 Oct).
+      const at = `2026-10-0${6 + (k % 3)}T11:00:00Z`
+      // 'review': the first planned activity and every third one fall outside the window (dates shifted by 4–12 days).
+      const outside = (mode === 'partial' && k % 3 === 0) || (mode === 'review' && (k === 1 || k % 3 === 0))
+      const shift = mode === 'review' ? 4 + ((nth * 3 + k) % 9) : 9
+      const date = outside ? addDays(w.end, shift) : w.end
+      const start = outside ? addDays(w.start, shift) : w.start
+      const version = { start, date, by: part.vendorName, byRole: 'Vendor' as const, at, remark: outside ? (mode === 'review' ? REMARKS[(nth + k) % REMARKS.length] : 'Tool modification at sub-supplier') : undefined }
+      if (mode === 'partial' && k === 5) {
+        e.vendorPlan = { current: version, history: [], status: 'Sent back', decision: { by: part.pic, at: '2026-10-10T10:00:00Z', comment: 'Align with the trial build date' } }
+        e.history = [...e.history, { timestamp: at, persona: 'Vendor', actorName: part.vendorName, action: `Planned dates ${start} → ${date}` },
+          { timestamp: '2026-10-10T10:00:00Z', persona: 'PIC', actorName: part.pic, action: `Sent back planned dates ${start} → ${date}`, comment: 'Align with the trial build date' }]
+        continue
+      }
+      e.vendorPlan = outside
+        ? { current: version, history: [], status: 'Submitted' }
+        : { current: version, history: [], status: 'Approved', decision: { by: 'Within the planned window', at } }
+      e.history = [...e.history, { timestamp: at, persona: 'Vendor', actorName: part.vendorName, action: `Planned dates ${start} → ${date}` }]
+    }
+  }
+  planPart('31100-M74LD1', 'full')
+  planPart('35520-M68P00', 'partial')
+  ;['31100-M74LD0', '71811-M82P00', '84701-M55R10', '31100-M74LD2', '71811-M82P02', '35520-M68P01', '84701-M55R11', '95100-M82P11', '39100-M74F01']
+    .forEach((no, n) => planPart(no, 'review', n))
+  // One bundled part with its own data for an activity: a copy of its main part's entry (after the main part's vendor
+  // plan is seeded, so the copy carries it), then changed for this part.
+  {
+    const seed = DEMO_PARTS.find((x) => x.partNo === OWN_DATA_PART)
+    const src = seed?.main ? entries.find((e) => e.partNo === seed.main && e.validationState === 'Draft' && Object.keys(e.values).length > 0) ?? entries.find((e) => e.partNo === seed.main) : undefined
+    if (seed && src) {
+      const textKey = Object.keys(src.values).find((k) => typeof src.values[k] === 'string')
+      entries.push({
+        ...src, id: makeEntryId(src.templateRowId, OWN_DATA_PART), partNo: OWN_DATA_PART, bundleOwn: true,
+        values: textKey ? { ...src.values, [textKey]: `${src.values[textKey]} (${OWN_DATA_PART.slice(-3)} colour)` } : { ...src.values },
+        history: [...src.history, { timestamp: '2026-10-09T10:00:00Z', persona: 'PIC', actorName: seed.pic, action: `Own data for this bundled part (copied from main part ${seed.main})` }],
+      })
+    }
+  }
+  seedPpvt(entries, parts, actById, templateRows, models)
+  seedPpvt(entries, parts, actById, templateRows, models, 'sop-15d', PPVT_DEMO_SAMPLES)
+  seedProcessAudit(entries, parts, actById, templateRows, models)
+  seedOtopVendor(entries, parts, actById, templateRows, models)
+  seedStageCustom(entries, parts, actById, templateRows, models)
   delayReasons.push(...seedVendorDelays(entries, parts, activities, templateRows, models, partReleases, partAcks, delayReasons))
   return { parts, entries, partReleases, partAcks, delayReasons, models }
+}
+
+/** One hand-written PPVT case: the form's values (calculated fields are filled in) and where it stands in the flow. */
+interface PpvtSample {
+  partNo: string
+  values: Record<string, any>
+  state: ActivityEntry['validationState']
+  history: (pic: string) => HistoryLog[]
+  /** Workflow step the entry is at (default: the last step when submitted / approved). */
+  step?: number
+}
+
+const PPVT_NEXT = 'Next verification cycle: repeat the PPVT (steps 1 and 2) and enter the fresh results.'
+const PPVT_MSIL_NG = 'MSIL PPVT check found NG: give the action plan and target date(s), then submit.'
+
+/**
+ * PPVT confirmation (sop-15) examples at every stage of the verification-cycle flow, replacing the generic sample
+ * values on these parts: just started (draft), NG being written up (draft), NG waiting for the PIC's classification or
+ * MSIL check, MSIL check NG (back to the vendor), Re-PPVT / countermeasure verification due (with the vendor), a new
+ * cycle OK waiting for the PIC's check or approval, closed cases (OK first time, OK after a new cycle, MSIL check OK),
+ * and on-time (Upcoming) cases.
+ */
+const PPVT_SAMPLES: PpvtSample[] = [
+  {
+    // Vendor scope, capacity and quality OK on the first cycle → Done, case Closed, approved.
+    partNo: '31100-M74LD0',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 450, capacity_observed: 480, target_date: '2026-10-08', quality_status: 'OK' }] },
+    state: 'Approved',
+    history: (pic) => [
+      { timestamp: '2026-10-09T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-11T10:00:00Z', persona: 'PIC', actorName: pic, action: 'Approved' }
+    ]
+  },
+  {
+    // Vendor scope, shared line, Both NG (600 observed vs 775 required, crimp rejections) → PIC: Re-PPVT → cycle 2 OK → Closed, approved.
+    partNo: '35520-M68P00',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [
+        {
+          volume_current: 675, volume_other: 100, capacity_observed: 600, target_date: '2026-09-25', quality_status: 'NG',
+          capacity_issue: 'Single crimping machine is the bottleneck for both models.',
+          capacity_action_plan: 'Install a second crimping machine and train two operators.',
+          capacity_target_date: '2026-10-05',
+          quality_issue: '1. Crimp height out of spec on 4 terminals.\n2. Insulation nicked on 2 wires.',
+          quality_action_plan: 'Replace the crimp applicator; check crimp height every 2 hours.',
+          rejection_pct: 3.5,
+          quality_target_date: '2026-10-08'
+        },
+        { volume_current: 675, volume_other: 100, capacity_observed: 790, target_date: '2026-10-08', quality_status: 'OK' }
+      ],
+      reverification_cycles: [{
+        requirement: 'Re-PPVT',
+        current_status: 'Second crimping machine running from 3 Oct; new applicator fitted on 6 Oct.',
+        capacity_cm_category: 'Additional facility installed',
+        quality_concern_category: 'Process correction',
+        case_status: 'Open',
+        target_date_if_pending: '2026-10-08',
+        capacity_impl_date: '2026-10-03',
+        quality_impl_date: '2026-10-06'
+      }]
+    },
+    state: 'Approved',
+    history: (pic) => [
+      { timestamp: '2026-09-26T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-09-29T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 1: Re-PPVT.' },
+      { timestamp: '2026-09-29T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT },
+      { timestamp: '2026-10-10T10:00:00Z', persona: 'Vendor', action: 'Submitted', comment: 'Cycle 2 OK: 790 / day against 775.' },
+      { timestamp: '2026-10-12T10:00:00Z', persona: 'PIC', actorName: pic, action: 'Approved' }
+    ]
+  },
+  {
+    // MSIL scope: the vendor says OK, the PIC's own check is capacity NG (430 vs 520) → back to the vendor for the plan and target date.
+    partNo: '71811-M82P00',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{ volume_current: 520, capacity_observed: 540, target_date: '2026-10-06', quality_status: 'OK' }],
+      ppvt_msil: [{ volume_current: 520, capacity_observed: 430, quality_status: 'OK', capacity_issue: 'Paint line cycle time is 20% over plan.' }]
+    },
+    state: 'Sent back',
+    history: (pic) => [
+      { timestamp: '2026-10-07T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-09T15:00:00Z', persona: 'PIC', actorName: pic, action: 'Sent back', comment: PPVT_MSIL_NG }
+    ]
+  },
+  {
+    // Vendor scope, Quality NG → PIC: Re-PPVT → cycle 2 started (with the vendor), case Open.
+    partNo: '84701-M55R10',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [
+        {
+          volume_current: 1200, capacity_observed: 1300, target_date: '2026-10-02', quality_status: 'NG',
+          quality_issue: 'Ra 0.9 µm against 0.8 µm max after grinding on 18 of 500 pins.',
+          quality_action_plan: 'Dress the grinding wheel twice as often; 100% Ra check until stable.',
+          rejection_pct: 3.6,
+          quality_target_date: '2026-10-20'
+        },
+        {}
+      ],
+      reverification_cycles: [{
+        requirement: 'Re-PPVT',
+        current_status: 'Countermeasure on trial at the vendor; Ra within limit on the last 3 lots.',
+        quality_concern_category: 'Process correction',
+        case_status: 'Open',
+        target_date_if_pending: '2026-10-20',
+        quality_impl_date: '2026-10-12'
+      }]
+    },
+    state: 'Sent back',
+    history: (pic) => [
+      { timestamp: '2026-10-03T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-06T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 1: Re-PPVT.' },
+      { timestamp: '2026-10-06T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT }
+    ]
+  },
+  {
+    // MSIL scope, the vendor's PPVT is capacity NG with a plan → waiting for the PIC's MSIL check.
+    partNo: '95100-M82P10',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{
+        volume_current: 300, capacity_observed: 260, target_date: '2026-10-10', quality_status: 'OK',
+        capacity_issue: 'Mould cooling time longer than planned.',
+        capacity_action_plan: 'Fit conformal cooling inserts in the mould; add a second shift on the press.',
+        capacity_target_date: '2026-11-05'
+      }]
+    },
+    state: 'Submitted',
+    history: () => [{ timestamp: '2026-10-11T10:00:00Z', persona: 'Vendor', action: 'Submitted' }]
+  },
+  {
+    // Just started: the vendor has entered the volume and target date, nothing measured yet → Not Done, draft.
+    partNo: '31100-M74LD1',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 450, target_date: '2026-10-28' }] },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // The vendor is writing up a quality NG (no plan or target date yet), not submitted → draft, case Open.
+    partNo: '84701-M55R11',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [{
+        volume_current: 900, capacity_observed: 950, target_date: '2026-10-12', quality_status: 'NG',
+        quality_issue: 'Thread damage on 12 bolts: thread rolling die worn.',
+        rejection_pct: 1.3
+      }]
+    },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // Vendor scope, capacity NG twice → PIC: Re-PPVT, then Countermeasure Verification → cycle 3 started; with the vendor.
+    partNo: '31100-M74LD2',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [
+        {
+          volume_current: 400, capacity_observed: 310, target_date: '2026-09-15', quality_status: 'OK',
+          capacity_issue: 'One aiming station for the whole line.',
+          capacity_action_plan: 'Run the aiming station on a second shift.',
+          capacity_target_date: '2026-09-28'
+        },
+        {
+          volume_current: 400, capacity_observed: 370, target_date: '2026-09-28', quality_status: 'OK',
+          capacity_issue: 'Second shift short of trained operators.',
+          capacity_action_plan: 'Add a second aiming station; train 3 more operators.',
+          capacity_target_date: '2026-10-25'
+        },
+        {}
+      ],
+      reverification_cycles: [
+        { requirement: 'Re-PPVT', current_status: 'Second shift started on 22 Sep.', capacity_cm_category: 'Additional working hours (not three shifts)', case_status: 'Open', target_date_if_pending: '2026-09-28', capacity_impl_date: '2026-09-22' },
+        { requirement: 'Countermeasure Verification', current_status: 'Second aiming station ordered; delivery 18 Oct.', capacity_cm_category: 'Additional facility installed', case_status: 'Open', target_date_if_pending: '2026-10-25' }
+      ]
+    },
+    state: 'Sent back',
+    history: (pic) => [
+      { timestamp: '2026-09-16T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-09-18T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 1: Re-PPVT.' },
+      { timestamp: '2026-09-18T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT },
+      { timestamp: '2026-09-29T10:00:00Z', persona: 'Vendor', action: 'Submitted', comment: 'Cycle 2: 370 / day, still capacity NG.' },
+      { timestamp: '2026-10-01T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 2: Countermeasure Verification.' },
+      { timestamp: '2026-10-01T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT }
+    ]
+  },
+  {
+    // MSIL scope: the vendor says quality NG, the PIC's own check is OK → the PIC's result is final: Closed, to approve.
+    partNo: '71811-M82P02',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{
+        volume_current: 350, capacity_observed: 380, target_date: '2026-10-05', quality_status: 'NG',
+        quality_issue: 'Gloss below the limit sample on the lower edge of 6 claddings.',
+        quality_action_plan: 'Raise mould temperature by 5 °C; check gloss each hour.',
+        rejection_pct: 1.7,
+        quality_target_date: '2026-10-18'
+      }],
+      ppvt_msil: [{ volume_current: 350, capacity_observed: 380, quality_status: 'OK' }]
+    },
+    state: 'Submitted',
+    history: (pic) => [
+      { timestamp: '2026-10-06T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-08T14:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'MSIL PPVT check: OK at 380 / day; gloss within the limit sample.' }
+    ]
+  },
+  {
+    // Vendor scope, capacity NG → PIC: Countermeasure Verification → cycle 2 OK, submitted: Closed, waiting for the PIC to approve.
+    partNo: '35520-M68P01',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [
+        {
+          volume_current: 500, capacity_observed: 440, target_date: '2026-09-30', quality_status: 'OK',
+          capacity_issue: 'Manual taping on the main branch.',
+          capacity_action_plan: 'Bring in a semi-automatic taping machine.',
+          capacity_target_date: '2026-10-12'
+        },
+        { volume_current: 500, capacity_observed: 520, target_date: '2026-10-12', quality_status: 'OK' }
+      ],
+      reverification_cycles: [{
+        requirement: 'Countermeasure Verification',
+        current_status: 'Taping machine installed on 9 Oct.',
+        capacity_cm_category: 'Additional facility installed',
+        case_status: 'Open',
+        target_date_if_pending: '2026-10-12',
+        capacity_impl_date: '2026-10-09'
+      }]
+    },
+    state: 'Submitted',
+    history: (pic) => [
+      { timestamp: '2026-10-01T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-02T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 1: Countermeasure Verification.' },
+      { timestamp: '2026-10-02T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT },
+      { timestamp: '2026-10-13T10:00:00Z', persona: 'Vendor', action: 'Submitted', comment: 'Cycle 2 OK: 520 / day against 500.' }
+    ]
+  },
+  {
+    // MSIL scope, cycle 1 quality NG by both → Re-PPVT → cycle 2: the vendor says OK, the PIC's check of it is still to do; Open.
+    partNo: '95100-M82P11',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [
+        {
+          volume_current: 280, capacity_observed: 300, target_date: '2026-09-26', quality_status: 'NG',
+          quality_issue: 'Short shot at the clip mounting boss.',
+          quality_action_plan: 'Add a vent at the boss; raise injection pressure.',
+          rejection_pct: 4.2,
+          quality_target_date: '2026-10-09'
+        },
+        { volume_current: 280, capacity_observed: 300, target_date: '2026-10-09', quality_status: 'OK' }
+      ],
+      ppvt_msil: [
+        { volume_current: 280, capacity_observed: 300, quality_status: 'NG', quality_issue: 'Short shot confirmed on 11 of 280.', rejection_pct: 3.9 },
+        {}
+      ],
+      reverification_cycles: [{
+        requirement: 'Re-PPVT',
+        current_status: 'Vent added to the mould on 5 Oct.',
+        quality_concern_category: 'Part correction',
+        case_status: 'Open',
+        target_date_if_pending: '2026-10-09',
+        quality_impl_date: '2026-10-05'
+      }]
+    },
+    state: 'Submitted',
+    history: (pic) => [
+      { timestamp: '2026-09-27T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-09-29T15:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'MSIL check NG; classified cycle 1: Re-PPVT.' },
+      { timestamp: '2026-09-29T15:00:01Z', persona: 'System' as any, action: 'Sent back', comment: PPVT_NEXT },
+      { timestamp: '2026-10-10T10:00:00Z', persona: 'Vendor', action: 'Submitted', comment: 'Cycle 2 OK.' }
+    ]
+  },
+  {
+    // MSIL scope, OK by the vendor and by the PIC's check → Closed, approved.
+    partNo: '39100-M74F01',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{ volume_current: 600, capacity_observed: 650, target_date: '2026-10-03', quality_status: 'OK' }],
+      ppvt_msil: [{ volume_current: 600, capacity_observed: 640, quality_status: 'OK' }]
+    },
+    state: 'Approved',
+    history: (pic) => [
+      { timestamp: '2026-10-04T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-07T12:00:00Z', persona: 'PIC', actorName: pic, action: 'Approved', comment: 'MSIL PPVT check OK at 640 / day.' }
+    ]
+  },
+  // ── Upcoming: on time and still to do (draft with the vendor, or submitted and waiting for the PIC) ──
+  {
+    // Draft: the vendor has planned the PPVT (volume and target date), nothing measured yet.
+    partNo: '38500-M74K00',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 800, target_date: '2026-11-20' }] },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // Draft: MSIL scope; the vendor has planned the PPVT, nothing measured yet.
+    partNo: '72330-M82P50',
+    values: { msil_scope: 'MSIL scope', ppvt_self: [{ volume_current: 420, target_date: '2026-11-25' }] },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // Draft: shared line (450 + 50), capacity 520 and quality OK; the vendor has not submitted it yet.
+    partNo: '35910-M74K10',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 450, volume_other: 50, capacity_observed: 520, target_date: '2026-10-14', quality_status: 'OK' }] },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // Draft: capacity NG (1180 vs 1500); the vendor is writing up the issue (no plan or target date yet).
+    partNo: '12611-M55R40',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [{
+        volume_current: 1500, capacity_observed: 1180, target_date: '2026-10-13', quality_status: 'OK',
+        capacity_issue: 'Two-cavity mould; cycle time 38 s against 30 s planned.'
+      }]
+    },
+    state: 'Draft',
+    history: () => []
+  },
+  {
+    // Submitted: Vendor scope, OK → Closed; waiting for the PIC to approve.
+    partNo: '17400-M55R30',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 950, capacity_observed: 1000, target_date: '2026-10-10', quality_status: 'OK' }] },
+    state: 'Submitted',
+    history: () => [{ timestamp: '2026-10-11T10:00:00Z', persona: 'Vendor', action: 'Submitted' }]
+  },
+  {
+    // Submitted: Vendor scope, shared line (2400 + 600), OK → Closed; waiting for the PIC to approve.
+    partNo: '75111-M68P50',
+    values: { msil_scope: 'Vendor scope', ppvt_self: [{ volume_current: 2400, volume_other: 600, capacity_observed: 3100, target_date: '2026-10-09', quality_status: 'OK' }] },
+    state: 'Submitted',
+    history: () => [{ timestamp: '2026-10-13T10:00:00Z', persona: 'Vendor', action: 'Submitted' }]
+  },
+  {
+    // Submitted: MSIL scope, the vendor says OK; the PIC's own check is still to do (case Open).
+    partNo: '82810-M82P30',
+    values: { msil_scope: 'MSIL scope', ppvt_self: [{ volume_current: 640, capacity_observed: 700, target_date: '2026-10-12', quality_status: 'OK' }] },
+    state: 'Submitted',
+    history: () => [{ timestamp: '2026-10-13T10:00:00Z', persona: 'Vendor', action: 'Submitted' }]
+  },
+  {
+    // Submitted: MSIL scope, the vendor's PPVT is quality NG with a plan; waiting for the PIC's check (case Open).
+    partNo: '74820-M82P60',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{
+        volume_current: 380, capacity_observed: 400, target_date: '2026-10-08', quality_status: 'NG',
+        quality_issue: 'Hinge pin flash makes the lid stick on 9 of 380.',
+        quality_action_plan: 'Re-cut the parting line at the hinge; add a flash check at the press.',
+        rejection_pct: 2.4,
+        quality_target_date: '2026-11-10'
+      }]
+    },
+    state: 'Submitted',
+    history: () => [{ timestamp: '2026-10-09T10:00:00Z', persona: 'Vendor', action: 'Submitted' }]
+  },
+  {
+    // Submitted: MSIL scope, the vendor and the PIC's check both OK → Closed; waiting for the PIC to approve.
+    partNo: '74410-M82P40',
+    values: {
+      msil_scope: 'MSIL scope',
+      ppvt_self: [{ volume_current: 520, capacity_observed: 560, target_date: '2026-10-07', quality_status: 'OK' }],
+      ppvt_msil: [{ volume_current: 520, capacity_observed: 540, quality_status: 'OK' }]
+    },
+    state: 'Submitted',
+    history: (pic) => [
+      { timestamp: '2026-10-08T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-12T14:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'MSIL PPVT check: OK at 540 / day.' }
+    ]
+  },
+  {
+    // Submitted: Vendor scope, quality NG → PIC: OK As It Is → the case ends (Closed); waiting for the PIC to approve.
+    partNo: '36620-M68P40',
+    values: {
+      msil_scope: 'Vendor scope',
+      ppvt_self: [{
+        volume_current: 700, capacity_observed: 760, target_date: '2026-09-28', quality_status: 'NG',
+        quality_issue: 'Cosmetic tape wrinkles on 3 harnesses (no functional effect).',
+        quality_action_plan: 'Re-train the taping operators; tension check at the start of each shift.',
+        rejection_pct: 0.4,
+        quality_target_date: '2026-10-10'
+      }],
+      reverification_cycles: [{
+        requirement: 'OK As It Is',
+        current_status: 'Cosmetic only; accepted by MSIL QA.',
+        quality_concern_category: 'Process correction',
+        case_status: 'Closed'
+      }]
+    },
+    state: 'Submitted',
+    history: (pic) => [
+      { timestamp: '2026-09-29T10:00:00Z', persona: 'Vendor', action: 'Submitted' },
+      { timestamp: '2026-10-01T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Classified cycle 1: OK As It Is — case closed.' }
+    ]
+  }
+]
+
+/** PPVT Confirmation (sop-15d, the client's Builder setup): one case per step of its verification-cycle flow. */
+type Meas = { cur: number; other?: number; obs: number; date: string; quality: 'OK' | 'NG' }
+/** One PPVT row: the measurements, and the NG details the row's statuses ask for (capacity NG = observed < total). */
+const ppvtRow = (m: Meas, ng: { capIssue?: string; capCm?: string; capPlan?: string; capDate?: string; qIssue?: string; qCm?: string; qPlan?: string; rej?: number; qDate?: string } = {}) => ({
+  current_volume: m.cur, ...(m.other ? { other_volume: m.other } : {}), capacity_observed: m.obs, ppvt_actual_date: m.date, quality_status: m.quality,
+  ...(m.obs < m.cur + (m.other ?? 0) ? { capacity_issue: ng.capIssue, capacity_cm_category: ng.capCm, capacity_action_plan: ng.capPlan, capacity_target_date: ng.capDate } : {}),
+  ...(m.quality === 'NG' ? { quality_issue: ng.qIssue, quality_cm_category: ng.qCm, quality_action_plan: ng.qPlan, rejection_pct: ng.rej, quality_target_date: ng.qDate } : {})
+})
+const CAP = { capIssue: 'Line short of the daily volume on the bottleneck station.', capCm: '2.Additional Working Hours but not three shift', capPlan: 'Second shift on the bottleneck station.', capDate: '2026-11-10' }
+const QUAL = { qIssue: 'Dimensional variation on 6 of 200 parts.', qCm: 'Process Correction', qPlan: 'Fixture re-set; hourly check for 3 lots.', rej: 3, qDate: '2026-11-12' }
+/** The vendor's closure of an action: closed on a date, or still open with the reason for delay. */
+const CAP_DONE = (on: string, why?: string) => ({ capacity_action_status: 'Closed', capacity_closure_remarks: 'Second shift running; daily volume met for a week.', capacity_closed_on: on, ...(why ? { capacity_delay_reason: why, capacity_delay_remark: 'Second shift operator training took a week longer.' } : {}) })
+const QUAL_DONE = (on: string, why?: string) => ({ quality_action_status: 'Closed', quality_closure_remarks: 'Countermeasure in place and verified on the line.', quality_closed_on: on, ...(why ? { quality_delay_reason: why, quality_delay_remark: 'Fixture spares came late from the tool room.' } : {}) })
+/** The PIC's MSIL PPVT measurements (total volume, capacity observed, date, quality). */
+const msilRow = (cur: number, obs: number, date: string, quality: string) => ({ current_volume: cur, capacity_observed: obs, ppvt_actual_date: date, quality_status: quality })
+const SENT_NEXT = 'Next verification cycle: repeat the PPVT and enter the fresh results.'
+const PPVT_DEMO_SAMPLES: PpvtSample[] = [
+  // Just started: the vendor has entered the volumes, nothing measured yet.
+  { partNo: '38500-M74K00', values: { vendor_ppvt: [{ current_volume: 800, other_volume: 150 }] }, state: 'Draft', history: () => [] },
+  // Vendor PPVT OK and submitted; the PIC has marked MSIL scope, the MSIL PPVT is still to do.
+  { partNo: '17400-M55R30', values: { scope: 'MSIL scope', vendor_ppvt: [ppvtRow({ cur: 950, obs: 1000, date: '2026-10-10', quality: 'OK' })] }, state: 'Submitted', step: 1,
+    history: () => [{ timestamp: '2026-10-11T10:00:00Z', persona: 'Vendor', action: 'Submitted' }] },
+  // Vendor scope, Vendor PPVT Both NG (600 vs 775; quality NG): the PIC's requirement is asked (no MSIL PPVT). The
+  // vendor's actions are past their target dates: capacity explained, quality not yet (back to the vendor for the reason).
+  { partNo: '31100-M74LD0', values: { scope: 'Vendor scope',
+    vendor_ppvt: [{ ...ppvtRow({ cur: 675, other: 100, obs: 600, date: '2026-10-08', quality: 'NG' }, { ...CAP, ...QUAL }), capacity_delay_reason: 'Others', capacity_delay_remark: 'Second shift operator training took a week longer.' }],
+  }, state: 'Submitted', step: 1,
+    history: () => [{ timestamp: '2026-10-09T10:00:00Z', persona: 'Vendor', action: 'Submitted' }] },
+  // MSIL scope, capacity NG on both → PIC: Re-PPVT → a new round for the vendor and MSIL; back with the vendor.
+  { partNo: '35520-M68P00', values: { scope: 'MSIL scope',
+    vendor_ppvt: [{ ...ppvtRow({ cur: 500, obs: 440, date: '2026-10-01', quality: 'OK' }, CAP), ...CAP_DONE('2026-11-08') }, {}],
+    msil_ppvt: [msilRow(500, 450, '2026-10-03', 'OK'), {}],
+    msil_requirement: [{ requirement: 'Re-PPVT' }, {}] }, state: 'Sent back',
+    history: (pic) => [{ timestamp: '2026-10-02T10:00:00Z', persona: 'Vendor', action: 'Submitted' }, { timestamp: '2026-10-05T11:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Requirement: Re-PPVT.' }, { timestamp: '2026-10-05T11:00:01Z', persona: 'System' as any, action: 'Sent back', comment: SENT_NEXT }] },
+  // Vendor quality NG, MSIL OK → PIC: Counter Measure Verification → the vendor's round 2 OK → all OK: the PIC closed
+  // it with comments (no SIC).
+  { partNo: '39100-M74F01', values: { scope: 'MSIL scope',
+    vendor_ppvt: [{ ...ppvtRow({ cur: 600, obs: 650, date: '2026-09-26', quality: 'NG' }, QUAL), ...QUAL_DONE('2026-10-02') }, ppvtRow({ cur: 600, obs: 660, date: '2026-10-09', quality: 'OK' })],
+    msil_ppvt: [msilRow(600, 655, '2026-09-28', 'OK')],
+    msil_requirement: [{ requirement: 'Counter Measure Verification', quality_cm_actual_date: '2026-10-02' }, {}],
+    closure_comments: 'Countermeasure verified; capacity and quality OK on both PPVTs.' }, state: 'Approved', step: 1,
+    history: (pic) => [{ timestamp: '2026-09-27T10:00:00Z', persona: 'Vendor', action: 'Submitted' }, { timestamp: '2026-10-10T10:00:00Z', persona: 'Vendor', action: 'Submitted' }, { timestamp: '2026-10-11T10:00:00Z', persona: 'PIC', actorName: pic, action: 'Approved', comment: 'All PPVTs OK.' }] },
+  // Vendor PPVT OK, MSIL PPVT capacity NG: the PIC's requirement is asked.
+  { partNo: '82810-M82P30', values: { scope: 'MSIL scope', vendor_ppvt: [ppvtRow({ cur: 640, obs: 700, date: '2026-10-12', quality: 'OK' })], msil_ppvt: [msilRow(640, 580, '2026-10-13', 'OK')] }, state: 'Submitted', step: 1,
+    history: () => [{ timestamp: '2026-10-12T15:00:00Z', persona: 'Vendor', action: 'Submitted' }] },
+  // Vendor capacity NG, MSIL OK → PIC: Counter Measure Verification → only the vendor's PPVT repeats (no new MSIL round).
+  { partNo: '71811-M82P00', values: { scope: 'MSIL scope',
+    vendor_ppvt: [{ ...ppvtRow({ cur: 520, obs: 430, date: '2026-10-06', quality: 'OK' }, CAP), ...CAP_DONE('2026-11-06') }, {}],
+    msil_ppvt: [msilRow(520, 540, '2026-10-08', 'OK')],
+    msil_requirement: [{ requirement: 'Counter Measure Verification' }, {}] }, state: 'Sent back',
+    history: (pic) => [{ timestamp: '2026-10-07T10:00:00Z', persona: 'Vendor', action: 'Submitted' }, { timestamp: '2026-10-09T15:00:00Z', persona: 'PIC', actorName: pic, action: 'Saved', comment: 'Requirement: Counter Measure Verification.' }, { timestamp: '2026-10-09T15:00:01Z', persona: 'System' as any, action: 'Sent back', comment: SENT_NEXT }] },
+  // MSIL scope, quality NG on both → PIC: OK As It Is → closed by the PIC with comments; now with the SIC for approval.
+  { partNo: '84701-M55R10', values: { scope: 'MSIL scope',
+    vendor_ppvt: [{ ...ppvtRow({ cur: 1200, obs: 1300, date: '2026-10-02', quality: 'NG' }, QUAL), ...QUAL_DONE('2026-11-18', 'Others') }],
+    msil_ppvt: [msilRow(1200, 1280, '2026-10-03', 'NG')],
+    msil_requirement: [{ requirement: 'OK As It Is' }],
+    closure_comments: 'Accepted as it is: 3% rejection within limit; SIC to approve.' }, state: 'Submitted', step: 2,
+    history: (pic) => [{ timestamp: '2026-10-04T10:00:00Z', persona: 'Vendor', action: 'Submitted' }, { timestamp: '2026-11-20T10:00:00Z', persona: 'PIC', actorName: pic, action: 'Approved', comment: 'OK As It Is.' }] }
+]
+
+/** Writes the PPVT examples onto their parts' sop-15 entry (made if missing); the vendor's planned dates are kept. */
+function seedPpvt(entries: ActivityEntry[], parts: PartRecord[], actById: Map<string, ActivityDefinition>, templateRows: TemplateRow[], models: ModelRecord[], activityId = 'sop-15', samples: PpvtSample[] = PPVT_SAMPLES) {
+  const def = actById.get(activityId)
+  if (!def) return
+  const lastStep = Math.max(0, def.flow.steps.length - 1)
+  for (const s of samples) {
+    const part = parts.find((p) => p.partNo === s.partNo)
+    const row = part && templateRows.find((r) => r.activityId === activityId && r.section === part.section)
+    if (!part || !row) continue
+    const model = models.find((m) => m.name === part.model)
+    const mrd = getMilestoneMrd(model, row.subType ? subTypeMrdKey(row.milestoneId, row.subType) : row.milestoneId) ?? '2026-12-15'
+    let values = evaluateCalculatedFields(def, structuredClone(s.values), part, mrd)
+    // As a save does: start the rows the values call for (e.g. the classification row of an NG cycle).
+    const extra = { ...ruleExtra(def, undefined, { part }), mrd }
+    const start = rowsToStart(def, values, extra)
+    if (start.length) {
+      for (const f of start) values[f.key] = [...(Array.isArray(values[f.key]) ? values[f.key] : []), newRowFor(f, 'System', values)]
+      values = evaluateCalculatedFields(def, values, part, mrd)
+    }
+    for (let pass = 0; pass < 4; pass++) {
+      const cond = evaluateConditionalRules(def.fields, values)
+      // Only entered values a rule hides (calculated and "not on the form" fields stay: other rules read them).
+      const hidden = def.fields.filter((f) => cond[f.key] && !cond[f.key].visible && f.key in values && !f.hiddenFromForm && f.source !== 'calculated')
+      if (hidden.length === 0) break
+      for (const f of hidden) delete values[f.key]
+    }
+    // Submitted once: the vendor's filled cells stay as submitted (FieldDefinition.lockSubmittedCells).
+    if (s.state !== 'Draft') values = stampSubmittedCells(def, values, 'Vendor')
+    const id = makeEntryId(row.id, part.partNo)
+    const old = entries.find((e) => e.id === id)
+    // Keep only the vendor-planning lines of the generic sample's history.
+    const planLines = (old?.history ?? []).filter((h) => /planned dates/i.test(h.action))
+    const history = [...planLines, ...s.history(part.pic)].sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+    const entry: ActivityEntry = {
+      ...(old ?? {}),
+      id,
+      templateRowId: row.id,
+      activityId,
+      partNo: part.partNo,
+      values,
+      validationState: s.state,
+      history,
+      currentStepIndex: s.step ?? (s.state === 'Approved' || s.state === 'Submitted' ? lastStep : 0),
+      updatedAt: NOW,
+      updatedBy: s.state === 'Submitted' || s.state === 'Draft' ? 'Vendor' : 'PIC'
+    }
+    if (old) entries[entries.indexOf(old)] = entry
+    else entries.push(entry)
+  }
+  // Other parts keep no generic PPVT values (they would not follow the flow): not started yet.
+  const worked = new Set(samples.map((s) => s.partNo))
+  for (let k = entries.length - 1; k >= 0; k--) {
+    const e = entries[k]
+    if (e.activityId === activityId && !worked.has(e.partNo) && !e.vendorPlan) entries.splice(k, 1)
+    else if (e.activityId === activityId && !worked.has(e.partNo)) entries[k] = { ...e, values: {}, validationState: 'Draft', currentStepIndex: 0, history: e.history.filter((h) => /planned dates/i.test(h.action)), updatedBy: 'Vendor' }
+  }
 }
 
 const SAMPLE_TODAY = '2026-10-15'
@@ -292,10 +1022,14 @@ function seedVendorDelays(
   ).filter((i) => {
     const a = i.activity
     return (
-      acked.has(i.part.partNo) && released.has(i.part.partNo) && !i.notApplicable &&
+      acked.has(i.part.partNo) && released.has(i.part.partNo) && !i.notApplicable && !followsMainPart(i) &&
       i.dates.status === 'resolved' && i.dates.end < SAMPLE_TODAY &&
       a.flow.steps[0]?.role === 'Vendor' && a.fields.some((f) => f.enteredBy === 'Vendor' && f.source !== 'calculated') &&
-      !taken.has(makeEntryId(i.row.id, i.part.partNo))
+      !taken.has(makeEntryId(i.row.id, i.part.partNo)) &&
+      // The OTOP examples stay with the vendor at their own step (seedOtopVendor).
+      !(i.activity.id === 'mpp-1' && OTOP_PART_LIST.some(([no]) => no === i.part.partNo)) &&
+      // The stage parts keep their step (with the vendor where they were put there).
+      !STAGE_INDEX.has(i.part.partNo)
     )
   })
   // Only the 10 chosen below should wait on the vendor. Any other late item the vendor holds is shown as already submitted.
@@ -416,7 +1150,7 @@ function seedExceptions(entries: ActivityEntry[], parts: PartRecord[]): DelayRea
   // In progress, awaiting PIC (step 0) — shows in PIC's "needs attention".
   dev(find('71811-M82P00', 'pp-3'), 2, 'Material grade substitution', 0, 'In progress', '2026-11-02', 'Vendor proposes equivalent PP-TD20 in place of specified grade pending approval.', 'EDOC-2026-0417')
   // Sent back — back at PIC (step 0).
-  dev(find('35520-M68P00', 'pp-4'), 3, 'Connector keying mismatch', 0, 'Sent back', '2026-10-30', 'Keying orientation differs from master sample; deviation raised for pilot build.', 'EDOC-2026-0421')
+  dev(find('35520-M68P00', 'pp-4'), 3, 'Connector keying mismatch', 0, 'Sent back', '2026-10-30', 'Keying orientation differs from master sample; deviation raised for SOP build.', 'EDOC-2026-0421')
   // Approved — closed, shows in the register.
   dev(find('84701-M55R10', 'pp-5'), 4, 'Surface finish Ra out of band', 2, 'Approved', '2026-10-20', 'Pin surface Ra 0.9 vs 0.8 max; accepted with monitoring.', 'EDOC-2026-0402')
 
@@ -462,7 +1196,7 @@ function seedExceptions(entries: ActivityEntry[], parts: PartRecord[]): DelayRea
   // In progress on the vendor, future date.
   act(find('71811-M82P00', 'pp-2'), 2, 'Re-run weld destructive test on 3 coupons', 'Vendor', 'In progress', '2026-10-26', 'Previous coupons failed shear; repeat with corrected fixture.', 'PIC', 'Anita Desai')
   // Open action assigned to the PIC themselves (follow-up).
-  act(find('35520-M68P00', 'pp-3'), 3, 'Schedule joint audit with SIC', 'PIC', 'Open', '2026-10-24', 'Align on pilot readiness before the next milestone.', 'SIC', 'SIC')
+  act(find('35520-M68P00', 'pp-3'), 3, 'Schedule joint audit with SIC', 'PIC', 'Open', '2026-10-24', 'Align on SOP readiness before the next milestone.', 'SIC', 'SIC')
   // Done action — history/register.
   act(find('84701-M55R10', 'pp-1'), 4, 'Update control plan with new Ra limit', 'Vendor', 'Done', '2026-10-13', 'Reflect the approved deviation in the control plan.', 'PIC', 'Suresh Nair')
   // Open action assigned to SIC — SIC "needs attention".
@@ -528,4 +1262,173 @@ function seedExceptions(entries: ActivityEntry[], parts: PartRecord[]): DelayRea
   delay('84701-M55R10', 'pp-4', 3, 'Manpower', 'Accepted', '2026-10-08', 'Shift shortage over the festival week.', '2026-10-18')
 
   return delayReasons
+}
+
+// ── Process audit examples (client, Dec 2): 20 parts, all with the PIC (PIC data entry), each at a different step ──
+type Obs = Record<string, any>
+const obs = (n: number, text: string, step: 'new' | 'sent' | 'approved' | 'rejected', extra: Obs = {}): Obs => {
+  const base: Obs = { point_no: n, raised_by: 'PIC', observation: text }
+  const plan = { action_plan: PA_PLANS[(n + text.length) % PA_PLANS.length], target_date: extra.target_date ?? '2026-11-10' }
+  const sentLog = { at: '2026-10-14T10:00:00Z', by: 'Vendor', action: 'Sent' }
+  if (step === 'new') return { ...base, ...extra }
+  if (step === 'sent') return { ...base, ...plan, _stage: 0, _log: [sentLog], ...extra }
+  if (step === 'rejected') return { ...base, ...plan, _stage: -1, pic_remark: 'Target date too late for MPP: bring it forward.', _note: { by: 'PIC', text: 'Target date too late for MPP: bring it forward.' }, _log: [sentLog, { at: '2026-10-16T09:00:00Z', by: 'PIC', action: 'Reject', text: 'Target date too late for MPP: bring it forward.', to: 'Vendor' }], ...extra }
+  return { ...base, ...plan, _stage: 1, pic_decision: 'Accept', _log: [sentLog, { at: '2026-10-16T09:00:00Z', by: 'PIC', action: 'Accept' }], ...extra }
+}
+/** The vendor's action marked closed, submitted at `at` (its Closure Date). */
+const closedAt = (at: string): Obs => ({ action_status: 'Closed', closure_remarks: 'Action implemented and verified at the station; evidence shared.', closure_date: at, _sent: ['action_status', 'closure_remarks'] })
+/** … and the PIC approved that closure (the observation is addressed). */
+const closureOk = (at: string): Obs => ({ ...closedAt(at), _stage: 2, _outcome: 'Accepted', pic_closure_decision: 'Accept' })
+const PA_PLANS = ['Poka-yoke sensor added at the station', 'WIS updated and displayed at the station', 'Operator retrained; skill matrix updated', 'Gauge calibration plan put in place', 'Red bin and NG tag rule implemented', 'First-off / last-off check added to the shift start']
+const PA_OBS = ['No poka-yoke for missing clip', 'WIS not displayed at the station', 'Operator not trained on the new fixture', 'Gauge calibration overdue', 'NG parts not segregated in a red bin', 'No first-off approval record']
+interface PaSample { values: Obs; note: string }
+const PROCESS_AUDIT_SAMPLES: PaSample[] = [
+  // Not started yet (the audit is to be planned).
+  { values: {}, note: 'not started' },
+  { values: {}, note: 'not started' },
+  { values: {}, note: 'not started' },
+  // Planned, not done yet.
+  { values: { audit_planned_date: '2026-10-20' }, note: 'planned' },
+  { values: { audit_planned_date: '2026-10-22' }, note: 'planned' },
+  { values: { audit_planned_date: '2026-10-28' }, note: 'planned' },
+  // Done, status still to be given.
+  { values: { audit_planned_date: '2026-10-08', audit_actual_date: '2026-10-09' }, note: 'done, status to give' },
+  { values: { audit_planned_date: '2026-10-10', audit_actual_date: '2026-10-12' }, note: 'done, status to give' },
+  // OK: the PIC closes it (no vendor).
+  { values: { audit_planned_date: '2026-10-05', audit_actual_date: '2026-10-06', audit_status: 'OK' }, note: 'OK, ready to close' },
+  { values: { audit_planned_date: '2026-10-07', audit_actual_date: '2026-10-07', audit_status: 'OK' }, note: 'OK, ready to close' },
+  // NG, observations still to be written.
+  { values: { audit_planned_date: '2026-10-09', audit_actual_date: '2026-10-10', audit_status: 'NG' }, note: 'NG, observations to add' },
+  // NG, observations with the vendor (plan and date owed).
+  { values: { audit_planned_date: '2026-10-06', audit_actual_date: '2026-10-08', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[0], 'new'), obs(2, PA_OBS[1], 'new')] }, note: 'NG, awaiting the vendor\'s plans' },
+  { values: { audit_planned_date: '2026-10-07', audit_actual_date: '2026-10-08', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[2], 'new')] }, note: 'NG, awaiting the vendor\'s plan' },
+  // NG, plans waiting for the PIC's decision.
+  { values: { audit_planned_date: '2026-10-05', audit_actual_date: '2026-10-06', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[3], 'sent'), obs(2, PA_OBS[4], 'sent'), obs(3, PA_OBS[5], 'sent')] }, note: 'NG, 3 plans to decide' },
+  { values: { audit_planned_date: '2026-10-04', audit_actual_date: '2026-10-05', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[0], 'sent', closedAt('2026-10-15T11:20')), obs(2, PA_OBS[2], 'approved')] }, note: 'NG, 1 plan to decide (its action already closed)' },
+  // NG, one plan rejected: back with the vendor; the other approved.
+  { values: { audit_planned_date: '2026-10-03', audit_actual_date: '2026-10-04', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[1], 'rejected', { target_date: '2026-11-28' }), obs(2, PA_OBS[3], 'approved')] }, note: 'NG, a plan rejected' },
+  // NG, plans approved; actions being closed by the vendor.
+  { values: { audit_planned_date: '2026-10-02', audit_actual_date: '2026-10-03', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[4], 'approved', closureOk('2026-10-28T15:05')), obs(2, PA_OBS[5], 'approved', closedAt('2026-11-02T11:15'))] }, note: 'NG, 1 closure approved, 1 to approve' },
+  { values: { audit_planned_date: '2026-10-01', audit_actual_date: '2026-10-02', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[2], 'approved'), obs(2, PA_OBS[0], 'approved'), obs(3, PA_OBS[1], 'approved')] }, note: 'NG, plans approved, actions open' },
+  // NG, every observation addressed: the PIC closes it.
+  { values: { audit_planned_date: '2026-09-29', audit_actual_date: '2026-09-30', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[3], 'approved', closureOk('2026-10-21T10:40')), obs(2, PA_OBS[4], 'approved', closureOk('2026-10-24T16:10'))] }, note: 'NG, all addressed, ready to close' },
+  { values: { audit_planned_date: '2026-09-30', audit_actual_date: '2026-10-01', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[5], 'approved', closedAt('2026-10-19T09:30'))] }, note: 'NG, action closed, closure to approve' }
+]
+/** Writes the Process audit examples onto the 20 Process audit parts (all with the PIC: draft, or not started). */
+function seedProcessAudit(entries: ActivityEntry[], parts: PartRecord[], actById: Map<string, ActivityDefinition>, templateRows: TemplateRow[], models: ModelRecord[]) {
+  const def = actById.get('mpp-5')
+  if (!def) return
+  PA_PART_LIST.forEach(([partNo], i) => {
+    const sample = PROCESS_AUDIT_SAMPLES[i]
+    const part = parts.find((p) => p.partNo === partNo)
+    const row = part && templateRows.find((r) => r.activityId === 'mpp-5' && r.section === part.section)
+    if (!part || !row || !sample) return
+    const id = makeEntryId(row.id, partNo)
+    const at = entries.findIndex((e) => e.id === id)
+    if (at >= 0) entries.splice(at, 1)
+    if (Object.keys(sample.values).length === 0) return // not started: no entry
+    const model = models.find((m) => m.name === part.model)
+    const mrd = getMilestoneMrd(model, row.milestoneId) ?? '2026-11-10'
+    const values = evaluateCalculatedFields(def, { applicability_part_wise: 'Y', ...structuredClone(sample.values) }, part, mrd)
+    entries.push({
+      id, templateRowId: row.id, activityId: 'mpp-5', partNo, values, validationState: 'Draft', currentStepIndex: 0, updatedAt: NOW, updatedBy: 'PIC',
+      history: [{ timestamp: '2026-10-10T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Saved', comment: `Process audit: ${sample.note}.` }]
+    })
+  })
+}
+
+// ── OTOP status examples (Vendor submit): 10 parts, all with the vendor, each at a different step ────────────────────
+// Dates follow each part's MPP MRD (m): the system target is m − 30; today is 15 Oct 2026 (no actual in the future).
+type OtopSample = { values: (m: string) => Record<string, any>; state: 'Draft' | 'Sent back'; note: string; sentBack?: string }
+const otopPlan = (m: string, end = -32) => ({ otop_planned_start_date: addDays(m, -55), otop_planned_end_date: addDays(m, end), otop_check: [{}] })
+const vendorReason = (m: string, extra: Record<string, any> = {}) => ({ round: 1, point_no: 1, raised_by: 'Vendor', due_to_ecn: 'N', breakup: 'Tool Not Ready', detail: 'Die trial NG: dimension out on 2 points; rework of the die needed.', action_plan: 'Die correction and re-trial', revised_otop_date: addDays(m, -6), ...extra })
+const OTOP_VENDOR_SAMPLES: OtopSample[] = [
+  { values: () => ({}), state: 'Draft', note: 'not started: plan to give' },
+  { values: () => ({}), state: 'Draft', note: 'not started: plan to give' },
+  { values: (m) => otopPlan(m), state: 'Draft', note: 'plan given, not started yet' },
+  { values: (m) => ({ ...otopPlan(m), otop_actual_start_date: addDays(m, -54) }), state: 'Draft', note: 'started, actual end to give' },
+  { values: (m) => ({ ...otopPlan(m), otop_actual_start_date: addDays(m, -54), otop_actual_end_date: addDays(m, -33) }), state: 'Draft', note: 'done on plan, ready to submit' },
+  // Done after its plan, still within the MRD: OTOP with a delay reason owed.
+  { values: (m) => ({ ...otopPlan(m, -42), otop_actual_start_date: addDays(m, -54), otop_actual_end_date: addDays(m, -32), otop_delay_reason: [{}] }), state: 'Draft', note: 'done late (within MRD): delay reason to give' },
+  // Plan beyond the MRD: Non-OTOP, the vendor gives the reasons.
+  { values: (m) => otopPlan(m, 12), state: 'Draft', note: 'plan beyond MRD (Non-OTOP): reasons to give' },
+  { values: (m) => ({ ...otopPlan(m, 12), non_otop_reasons: [vendorReason(m)] }), state: 'Draft', note: 'Non-OTOP reason with plan, to send to MSIL' },
+  // The PIC raised a reason: the vendor owes its plan and revised OTOP date.
+  { values: (m) => ({ ...otopPlan(m, 12), non_otop_reasons: [{ round: 1, point_no: 1, raised_by: 'PIC', due_to_ecn: 'N', breakup: 'Process Not Ready', detail: 'Cycle time 48 s against 40 s target at the welding station.' }] }), state: 'Sent back', note: 'PIC raised a Non-OTOP reason: plan to give', sentBack: 'Non-OTOP: give the action plan and revised OTOP date for the reason raised by MSIL.' },
+  // The PIC rejected the vendor's plan: back to the vendor with the PIC's remark.
+  { values: (m) => ({ ...otopPlan(m, 12), non_otop_reasons: [vendorReason(m, { revised_otop_date: addDays(m, 4), pic_remark: 'Revised date is after the MRD: bring it within MPP MRD.', _stage: -1, _note: { by: 'PIC', text: 'Revised date is after the MRD: bring it within MPP MRD.' }, _log: [{ at: '2026-10-10T10:00:00Z', by: 'Vendor', action: 'Sent' }, { at: '2026-10-12T09:30:00Z', by: 'PIC', action: 'Reject', text: 'Revised date is after the MRD: bring it within MPP MRD.', to: 'Vendor' }] })] }), state: 'Sent back', note: 'Non-OTOP plan rejected by MSIL: revise it', sentBack: 'Revised date is after the MRD: bring it within MPP MRD.' }
+]
+/** Writes the OTOP examples onto the 10 OTOP parts (all with the vendor: draft, or sent back). */
+function seedOtopVendor(entries: ActivityEntry[], parts: PartRecord[], actById: Map<string, ActivityDefinition>, templateRows: TemplateRow[], models: ModelRecord[]) {
+  const def = actById.get('mpp-1')
+  if (!def) return
+  OTOP_PART_LIST.forEach(([partNo], i) => {
+    const sample = OTOP_VENDOR_SAMPLES[i]
+    const part = parts.find((p) => p.partNo === partNo)
+    const row = part && templateRows.find((r) => r.activityId === 'mpp-1' && r.section === part.section)
+    if (!part || !row || !sample) return
+    const id = makeEntryId(row.id, partNo)
+    const at = entries.findIndex((e) => e.id === id)
+    if (at >= 0) entries.splice(at, 1)
+    const model = models.find((m) => m.name === part.model)
+    const mrd = getMilestoneMrd(model, row.milestoneId) ?? '2026-11-05'
+    const raw = sample.values(mrd)
+    if (Object.keys(raw).length === 0) return // not started: no entry
+    const values = evaluateCalculatedFields(def, structuredClone(raw), part, mrd)
+    const history: ActivityEntry['history'] = [{ timestamp: '2026-10-09T10:00:00Z', persona: 'Vendor', actorName: part.vendorName, action: 'Saved', comment: `OTOP: ${sample.note}.` }]
+    if (sample.state === 'Sent back') {
+      history.unshift({ timestamp: '2026-10-08T10:00:00Z', persona: 'Vendor', actorName: part.vendorName, action: 'Submitted' })
+      history.push({ timestamp: '2026-10-12T09:30:00Z', persona: 'PIC', actorName: part.pic, action: 'Sent back', comment: sample.sentBack })
+    }
+    entries.push({ id, templateRowId: row.id, activityId: 'mpp-1', partNo, values, validationState: sample.state, currentStepIndex: 0, updatedAt: NOW, updatedBy: sample.state === 'Sent back' ? 'PIC' : 'Vendor', history })
+  })
+}
+
+// ── Stage parts: PPVT and Process audit, from their hand-written examples ────────────────────────────────────────────
+/** The PPVT examples by step: with the vendor, with the PIC, with the SIC, closed. */
+const ppvtByStep = (): PpvtSample[][] => [
+  PPVT_DEMO_SAMPLES.filter((x) => x.state === 'Draft' || x.state === 'Sent back'),
+  PPVT_DEMO_SAMPLES.filter((x) => x.state === 'Submitted' && (x.step ?? 1) === 1),
+  PPVT_DEMO_SAMPLES.filter((x) => x.state === 'Submitted' && x.step === 2),
+  PPVT_DEMO_SAMPLES.filter((x) => x.state === 'Approved')
+]
+/** Process audit examples closed by the PIC: OK, or NG with every plan and closure approved. */
+const PA_CLOSED: Obs[] = [
+  { audit_planned_date: '2026-09-25', audit_actual_date: '2026-09-26', audit_status: 'OK' },
+  { audit_planned_date: '2026-09-22', audit_actual_date: '2026-09-23', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[0], 'approved', closureOk('2026-10-08T10:15'))] },
+  { audit_planned_date: '2026-09-20', audit_actual_date: '2026-09-21', audit_status: 'NG', ng_observations: [obs(1, PA_OBS[1], 'approved', closureOk('2026-10-06T12:00')), obs(2, PA_OBS[3], 'approved', closureOk('2026-10-09T16:30'))] }
+]
+function seedStageCustom(entries: ActivityEntry[], parts: PartRecord[], actById: Map<string, ActivityDefinition>, templateRows: TemplateRow[], models: ModelRecord[]) {
+  // PPVT: 10 per step (vendor, PIC, SIC, closed), each a copy of an example of that step under the stage part's number.
+  const steps = ppvtByStep()
+  const ppvt: PpvtSample[] = []
+  for (const [no, k] of STAGE_INDEX) {
+    const list = steps[k % 4]
+    if (list.length) ppvt.push({ ...list[Math.floor(k / 4) % list.length], partNo: no })
+  }
+  // One call with every PPVT example: seedPpvt resets the PPVT entries of parts not in its list.
+  seedPpvt(entries, parts, actById, templateRows, models, 'sop-15d', [...PPVT_DEMO_SAMPLES, ...ppvt])
+  // Process audit: half with the PIC at different steps (data entry, observations with the vendor, closures to
+  // approve), half closed by the PIC.
+  const def = actById.get('mpp-5')
+  if (!def) return
+  const open = PROCESS_AUDIT_SAMPLES.filter((x) => Object.keys(x.values).length > 0)
+  for (const [partNo, k] of STAGE_INDEX) {
+    const part = parts.find((p) => p.partNo === partNo)
+    const row = part && templateRows.find((r) => r.activityId === 'mpp-5' && r.section === part.section)
+    if (!part || !row) continue
+    const closed = k % 2 === 1
+    const raw = closed ? PA_CLOSED[Math.floor(k / 2) % PA_CLOSED.length] : open[Math.floor(k / 2) % open.length].values
+    const mrd = getMilestoneMrd(models.find((m) => m.name === part.model), row.milestoneId) ?? '2026-11-10'
+    const values = evaluateCalculatedFields(def, { applicability_part_wise: 'Y', ...structuredClone(raw) }, part, mrd)
+    const id = makeEntryId(row.id, partNo)
+    const at = entries.findIndex((e) => e.id === id)
+    if (at >= 0) entries.splice(at, 1)
+    entries.push({
+      id, templateRowId: row.id, activityId: 'mpp-5', partNo, values, validationState: closed ? 'Approved' : 'Draft', currentStepIndex: 0, updatedAt: NOW, updatedBy: 'PIC',
+      history: closed
+        ? [{ timestamp: '2026-10-10T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Approved', comment: 'Closed by the PIC' }]
+        : [{ timestamp: '2026-10-10T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Saved' }]
+    })
+  }
 }

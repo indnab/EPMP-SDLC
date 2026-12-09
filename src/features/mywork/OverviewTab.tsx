@@ -1,6 +1,6 @@
 /**
  * My Workspace → Overview building blocks: compact KPI segments (Parts, Activities, Models) that sit beside the
- * "Insights by" chart, and the model-wise cards (priority models face up, the rest behind "More models").
+ * "Workspace by" chart, and the model-wise cards (priority models face up, the rest behind "More models").
  * Every number opens the matching list.
  *
  * Development stage of a model, from its SOP date (its archetype's last milestone date): before SOP = under
@@ -21,6 +21,8 @@ import type { FilteredInstance, WorkBucket } from '../../engine'
 import { useQAStore } from '../../store/qaStore'
 import { DEMO_TODAY } from '../scope'
 import { ExportSection } from '../export/ExportSection'
+import { Grip, sortableCls, useSortable } from '../sortable'
+import type { ReactNode } from 'react'
 
 /** Roles an activity can be pending at (see engine.pendencyOf). */
 export const PEND_ROLES = ['PIC', 'SIC', 'Vendor', 'DPM'] as const
@@ -30,7 +32,7 @@ export type PendRole = (typeof PEND_ROLES)[number]
 export const MINE_KEYS = ['picUpdate', 'vendorUpdate', 'approvePIC', 'approveSIC', 'approveDPM'] as const
 export type MineKey = (typeof MINE_KEYS)[number]
 /**
- * Who has to act next on an open activity: data entry by the PIC or the Vendor, or an OEM approval (a submitted
+ * Who has to act next on an open activity: data entry by the PIC or the Vendor, or an MSIL approval (a submitted
  * activity waiting at the PIC, SIC or DPM step of its flow). Together they are every open activity.
  */
 export function mineBucket(p: { role: string } | null, status: string): MineKey | null {
@@ -74,6 +76,8 @@ interface Tile {
   icon: string
   onClick?: () => void
   hint?: string
+  /** Sub-heading the tile sits under inside its card (tiles of a group stay together). */
+  group?: string
 }
 
 /** Which KPI tiles are hidden (remembered on this screen as the default). */
@@ -142,7 +146,7 @@ function TilePicker({ title, tiles }: { title: string; tiles: Tile[] }) {
   )
 }
 
-function Segment({ id, title, icon, tiles: given, className = '' }: { id: string; title: string; icon: string; tiles: Tile[]; className?: string }) {
+function Segment({ id, title, icon, tiles: given, className = '', grip }: { id: string; title: string; icon: string; tiles: Tile[]; className?: string; grip?: ReactNode }) {
   const [collapsed, toggle] = useCollapsed(id)
   const { hidden, order, setOrder } = useHiddenTiles()
   const tiles = inSavedOrder(given, order[id])
@@ -157,9 +161,9 @@ function Segment({ id, title, icon, tiles: given, className = '' }: { id: string
     setOrder(id, ids)
   }
   return (
-    <section className={`epmp-card p-3 ${collapsed ? 'self-start' : ''} ${className}`}>
+    <section className={`epmp-card p-3 ${collapsed ? '' : 'h-full'} ${className}`}>
       <h3 className={`flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-[#344054] ${collapsed ? '' : 'mb-2'}`}>
-        <FbIcon name={icon} size={12} />{title}
+        {grip}<FbIcon name={icon} size={12} />{title}
         <span className="ml-auto flex items-center gap-0.5">
           {order[id]?.length ? (
             <button type="button" onClick={() => setOrder(id, [])} title="Back to the default order" data-export-ignore="true"
@@ -172,8 +176,12 @@ function Segment({ id, title, icon, tiles: given, className = '' }: { id: string
       {!collapsed && (visible.length === 0 ? (
         <p className="py-2 text-[10.5px] text-[var(--color-muted)]">All tiles hidden. Use <FbIcon name="cog" size={11} /> to show them.</p>
       ) : (
+        <div className="space-y-2.5">
+        {[...new Set(visible.map((t) => t.group ?? ''))].map((g) => (
+        <div key={g}>
+        {g && <h4 className="mb-1.5 text-[10px] font-semibold text-[var(--color-muted)]">{g}</h4>}
         <div className={TILE_GRID}>
-          {visible.map(({ id: tid, ...t }) => (
+          {visible.filter((t) => (t.group ?? '') === g).map(({ id: tid, group: _g, ...t }) => (
             <div key={tid} draggable title="Drag to reorder"
               onDragStart={(e) => { setDragId(tid); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', tid) }}
               onDragOver={(e) => { if (dragId) { e.preventDefault(); setOverId(tid) } }}
@@ -184,6 +192,9 @@ function Segment({ id, title, icon, tiles: given, className = '' }: { id: string
               <KpiCard {...t} />
             </div>
           ))}
+        </div>
+        </div>
+        ))}
         </div>
       ))}
     </section>
@@ -200,7 +211,7 @@ const addMonths = (d: string, n: number) => {
 }
 
 /** Development stage per model (see the file comment). */
-function useModelStages(parts: PartRecord[]) {
+export function useModelStages(parts: PartRecord[]) {
   const { models, projects, archetypes } = useQAStore()
   return useMemo(() => {
     const out = new Map<string, 'under' | 'developed' | 'past'>()
@@ -215,15 +226,26 @@ function useModelStages(parts: PartRecord[]) {
   }, [parts, models, projects, archetypes])
 }
 
-/** Parts / Activities / Models KPI segments, compact, for the left of the "Insights by" chart. */
-export function OverviewKpis({ instances, parts, pendingRelease, awaitingAck, returned, delayReviews, onGo }: {
+/** The Overdue tiles, by who has to act next (see mineBucket). */
+export const OVERDUE_TILES: [MineKey, string][] = [
+  ['picUpdate', 'PIC data entry overdue'],
+  ['vendorUpdate', 'Vendor data entry overdue'],
+  ['approvePIC', 'PIC approval overdue'],
+  ['approveSIC', 'SIC approval overdue'],
+  ['approveDPM', 'DPM approval overdue'],
+]
+
+/** Parts / Activities / Models KPI segments, compact, for the left of the "Workspace by" chart. */
+export function OverviewKpis({ instances, parts, deletedParts, onShowDeleted, onScope, delayReviews, onGo }: {
   /** The role's activity instances (part × activity), after the page filters. */
   instances: FilteredInstance[]
   /** The role's parts, after the page filters. */
   parts: PartRecord[]
-  pendingRelease: number
-  awaitingAck: number
-  returned: number
+  /** Parts SAP / ENOVIA deleted (off the work screens), after the page filters. */
+  deletedParts: number
+  onShowDeleted: () => void
+  /** Scope tile click: select these models / parts (and status) in the page filters and open Activity Update. */
+  onScope: (pick: { models: string[]; parts: string[]; status?: WorkBucket }) => void
   delayReviews: number
   onGo: OverviewGo
 }) {
@@ -233,64 +255,103 @@ export function OverviewKpis({ instances, parts, pendingRelease, awaitingAck, re
   // Parts and activities are counted up to SOP + 3 months.
   const counted = useMemo(() => instances.filter((i) => stageOf.get(i.part.model) !== 'past'), [instances, stageOf])
   const totals = useMemo(() => bucketTotals(counted), [counted])
-  const partStats = useMemo(() => ({
-    under: parts.filter((p) => stageOf.get(p.model) === 'under').length,
-    developed: parts.filter((p) => stageOf.get(p.model) === 'developed').length,
-  }), [parts, stageOf])
+  // Scope: unique models / vendors / parts, under development vs developed (up to SOP + 3 months).
+  const scope = useMemo(() => {
+    // Parts with at least one NG / rework activity (among the counted activities).
+    const ngNos = new Set(counted.filter((i) => workBucket(i) === 'NG').map((i) => i.part.partNo))
+    const of = (stage: 'under' | 'developed') => {
+      const ps = parts.filter((p) => stageOf.get(p.model) === stage)
+      const models = [...new Set(ps.map((p) => p.model))]
+      const partNos = [...new Set(ps.map((p) => p.partNo))]
+      const ng = partNos.filter((n) => ngNos.has(n))
+      return {
+        models: models.length,
+        vendors: new Set(ps.map((p) => p.vendorCode || p.vendorName).filter(Boolean)).size,
+        parts: partNos.length,
+        ng: ng.length,
+        // What a click selects in the page filters (then Activity Update opens on them).
+        pickAll: { models, parts: partNos },
+        pickNg: { models: [...new Set(ps.filter((p) => ngNos.has(p.partNo)).map((p) => p.model))], parts: ng, status: 'NG' as const },
+      }
+    }
+    return { under: of('under'), developed: of('developed') }
+  }, [parts, stageOf, counted])
   const act = useMemo(() => {
     const toVendor = counted.filter(isReturnedToVendor)
     // Where each open activity is pending right now.
     const mine: Record<MineKey, number> = { picUpdate: 0, vendorUpdate: 0, approvePIC: 0, approveSIC: 0, approveDPM: 0 }
+    // Overdue (past the planned end, not approved), split by who has to act next.
+    const overdue: Record<MineKey, number> = { picUpdate: 0, vendorUpdate: 0, approvePIC: 0, approveSIC: 0, approveDPM: 0 }
     for (const i of counted) {
       const pend = pendencyOf(i, { picAssignments, releases: partReleases, acks: partAcks, today: DEMO_TODAY })
       const m = mineBucket(pend, i.status)
       if (m) mine[m] += 1
+      if (m && workBucket(i) === 'Delayed') overdue[m] += 1
     }
     return {
       mine,
+      overdue,
       returnedToVendor: toVendor.length,
       returnedToVendorBy: { PIC: toVendor.filter((i) => returnedTo(i)?.by === 'PIC').length, SIC: toVendor.filter((i) => returnedTo(i)?.by === 'SIC').length },
       returnedToPic: counted.filter(isReturnedToPicBySic).length,
     }
   }, [counted, picAssignments, partReleases, partAcks])
-  const modelStats = useMemo(() => {
-    const vals = [...stageOf.values()]
-    return { under: vals.filter((v) => v === 'under').length, developed: vals.filter((v) => v === 'developed').length }
-  }, [stageOf])
+
+  const cards: { id: string; title: string; icon: string; className: string; tiles: Tile[] }[] = [
+    { id: 'ov-parts', title: 'Scope', icon: 'list', className: 'min-w-[280px] flex-[3_1_380px]', tiles: [
+      { id: 'scope.under.models', group: 'Under Development', title: 'Total unique models', value: scope.under.models, color: '#2153f5', icon: 'grid', hint: 'Models before SOP', onClick: () => onScope(scope.under.pickAll) },
+      { id: 'scope.under.vendors', group: 'Under Development', title: 'Total unique vendors', value: scope.under.vendors, color: '#2153f5', icon: 'users', hint: 'Vendors of parts of models before SOP', onClick: () => onScope(scope.under.pickAll) },
+      { id: 'scope.under.parts', group: 'Under Development', title: 'Total unique parts', value: scope.under.parts, color: '#2153f5', icon: 'tools', hint: 'Parts of models before SOP', onClick: () => onScope(scope.under.pickAll) },
+      { id: 'scope.under.ng', group: 'Under Development', title: 'Total unique NG parts', value: scope.under.ng, color: WORK_BUCKET_COLORS.NG, icon: 'close-circle', hint: 'Parts with at least one NG / rework activity', onClick: () => onScope(scope.under.pickNg) },
+      { id: 'scope.dev.models', group: 'Developed (< SOP + 3 months)', title: 'Total unique models', value: scope.developed.models, color: '#10b981', icon: 'grid', hint: 'Models past SOP, up to SOP + 3 months', onClick: () => onScope(scope.developed.pickAll) },
+      { id: 'scope.dev.parts', group: 'Developed (< SOP + 3 months)', title: 'Total unique parts', value: scope.developed.parts, color: '#10b981', icon: 'check', hint: 'Parts of models past SOP, up to SOP + 3 months', onClick: () => onScope(scope.developed.pickAll) },
+      { id: 'scope.dev.ng', group: 'Developed (< SOP + 3 months)', title: 'Total unique NG parts', value: scope.developed.ng, color: WORK_BUCKET_COLORS.NG, icon: 'close-circle', hint: 'Parts with at least one NG / rework activity', onClick: () => onScope(scope.developed.pickNg) },
+      { id: 'scope.deleted', group: 'Deleted in SAP / ENOVIA', title: 'Part Deleted', value: deletedParts, color: '#dc2626', icon: 'close-circle', onClick: onShowDeleted, hint: 'Parts deleted in SAP or ENOVIA (recalled from the vendor; listed in Part Allocation). Their data is kept and comes back if the part is activated again.' },
+    ] },
+    { id: 'ov-activities', title: 'Activities', icon: 'clipboard-list', className: 'min-w-[280px] flex-[6_1_560px]', tiles: [
+      // Status
+      { id: 'act.upcoming', title: 'Upcoming', value: totals.Upcoming, color: WORK_BUCKET_COLORS.Upcoming, icon: 'calendar-month', onClick: () => onGo('overview', { bucket: 'Upcoming' }) },
+      { id: 'act.completed', title: 'Completed', value: totals.Completed, color: WORK_BUCKET_COLORS.Completed, icon: 'check-circle', onClick: () => onGo('overview', { bucket: 'Completed' }) },
+      // Overdue (past the planned end, not approved), by who has to act next
+      ...OVERDUE_TILES.map(([mk, title]) => ({
+        id: `act.overdue.${mk}`, title, value: act.overdue[mk], color: WORK_BUCKET_COLORS.Delayed, icon: 'exclamation-circle',
+        onClick: () => onGo('overview', { bucket: 'Delayed', mine: mk }), hint: `${title}: past the planned end and not approved`,
+      })),
+      { id: 'act.ng', title: 'NG / Rework', value: totals.NG, color: WORK_BUCKET_COLORS.NG, icon: 'close-circle', onClick: () => onGo('overview', { bucket: 'NG' }), hint: 'Sent back for rework (NG concerns)' },
+      // Who has to act next (these three together are every open activity)
+      { id: 'act.picUpdate', title: 'PIC data entry pending', value: act.mine.picUpdate, color: '#6d28d9', icon: 'pen', onClick: () => onGo('overview', { mine: 'picUpdate' }), hint: 'Open activities the PIC has to fill, release or redo' },
+      { id: 'act.vendorUpdate', title: 'Awaiting Vendor update', value: act.mine.vendorUpdate, color: '#f97316', icon: 'clipboard', onClick: () => onGo('overview', { mine: 'vendorUpdate' }), hint: 'Open activities the vendor has to fill, acknowledge or redo' },
+      // MSIL approval: submitted activities, by the step they wait at
+      { id: 'act.approvePIC', title: 'Awaiting PIC approval', value: act.mine.approvePIC, color: '#0891b2', icon: 'check', onClick: () => onGo('overview', { mine: 'approvePIC' }), hint: 'MSIL approval: submitted, waiting at the PIC step' },
+      { id: 'act.approveSIC', title: 'Awaiting SIC approval', value: act.mine.approveSIC, color: '#8b5cf6', icon: 'check', onClick: () => onGo('overview', { mine: 'approveSIC' }), hint: 'MSIL approval: submitted, waiting at the SIC step' },
+      { id: 'act.approveDPM', title: 'Awaiting DPM approval', value: act.mine.approveDPM, color: '#6366f1', icon: 'check', onClick: () => onGo('overview', { mine: 'approveDPM' }), hint: 'MSIL approval: submitted, waiting at the DPM step' },
+      // Returned / exceptions
+      ...(currentPersona === 'PIC' ? [{ id: 'act.returnedToVendor', title: 'Returned to vendor', value: act.returnedToVendor, color: '#ea580c', icon: 'reply', onClick: () => onGo('overview', { ret: 'vendor' }), hint: `Activities returned to the vendor (by PIC ${act.returnedToVendorBy.PIC}, by SIC ${act.returnedToVendorBy.SIC})` }] : []),
+      ...(currentPersona === 'SIC' ? [{ id: 'act.returnedToPic', title: 'Returned to PIC', value: act.returnedToPic, color: '#ea580c', icon: 'reply', onClick: () => onGo('overview', { ret: 'pic' }), hint: 'Activities you (SIC) returned to the PIC' }] : []),
+      { id: 'act.delayReviews', title: 'Delay reviews', value: delayReviews, color: '#2563eb', icon: 'calendar-month', onClick: () => onGo('worklist'), hint: 'Vendor delay reasons waiting for review (in My Approvals)' },
+    ] },
+  ]
+  const sort = useSortable('ov-kpi-cards', cards.map((c) => c.id))
+  const byId = new Map(cards.map((c) => [c.id, c]))
 
   return (
-    <ExportSection id="mw-ov-kpis" label="Overview – parts, activities, models" className="mb-3 flex flex-wrap items-stretch gap-3">
-      <Segment id="ov-parts" title="Parts" icon="list" className="min-w-[280px] flex-[3_1_380px]" tiles={[
-        { id: 'parts.under', title: 'Under dev.', value: partStats.under, color: '#2153f5', icon: 'tools', hint: 'Under development: parts of models before SOP' },
-        { id: 'parts.developed', title: 'Developed', value: partStats.developed, color: '#10b981', icon: 'check', hint: 'Developed: parts of models past SOP, up to SOP + 3 months' },
-        { id: 'parts.pendingRelease', title: 'Pending release', value: pendingRelease, color: '#d97706', icon: 'reply', onClick: () => onGo('actions', { focus: 'release' }) },
-        { id: 'parts.awaitingAck', title: 'Awaiting vendor ack.', value: awaitingAck, color: '#2563eb', icon: 'clipboard', onClick: () => onGo('actions', { focus: 'release' }), hint: 'Released, awaiting vendor acknowledgement' },
-        { id: 'parts.returned', title: 'Returned by vendor', value: returned, color: '#dc2626', icon: 'undo', onClick: () => onGo('actions', { focus: 'release' }) },
-      ]} />
-      <Segment id="ov-activities" title="Activities" icon="clipboard-list" className="min-w-[280px] flex-[6_1_560px]" tiles={[
-        // Status
-        { id: 'act.upcoming', title: 'Upcoming', value: totals.Upcoming, color: WORK_BUCKET_COLORS.Upcoming, icon: 'calendar-month', onClick: () => onGo('overview', { bucket: 'Upcoming' }) },
-        { id: 'act.completed', title: 'Completed', value: totals.Completed, color: WORK_BUCKET_COLORS.Completed, icon: 'check-circle', onClick: () => onGo('overview', { bucket: 'Completed' }) },
-        { id: 'act.delayed', title: 'Overdue', value: totals.Delayed, color: WORK_BUCKET_COLORS.Delayed, icon: 'exclamation-circle', onClick: () => onGo('overview', { bucket: 'Delayed' }), hint: 'Past the planned end and not approved' },
-        { id: 'act.ng', title: 'NG / Rework', value: totals.NG, color: WORK_BUCKET_COLORS.NG, icon: 'close-circle', onClick: () => onGo('overview', { bucket: 'NG' }), hint: 'Sent back for rework (NG concerns)' },
-        // Who has to act next (these three together are every open activity)
-        { id: 'act.picUpdate', title: 'PIC data entry pending', value: act.mine.picUpdate, color: '#6d28d9', icon: 'pen', onClick: () => onGo('overview', { mine: 'picUpdate' }), hint: 'Open activities the PIC has to fill, release or redo' },
-        { id: 'act.vendorUpdate', title: 'Awaiting Vendor update', value: act.mine.vendorUpdate, color: '#f97316', icon: 'clipboard', onClick: () => onGo('overview', { mine: 'vendorUpdate' }), hint: 'Open activities the vendor has to fill, acknowledge or redo' },
-        // OEM approval: submitted activities, by the step they wait at
-        { id: 'act.approvePIC', title: 'Awaiting PIC approval', value: act.mine.approvePIC, color: '#0891b2', icon: 'check', onClick: () => onGo('overview', { mine: 'approvePIC' }), hint: 'OEM approval: submitted, waiting at the PIC step' },
-        { id: 'act.approveSIC', title: 'Awaiting SIC approval', value: act.mine.approveSIC, color: '#8b5cf6', icon: 'check', onClick: () => onGo('overview', { mine: 'approveSIC' }), hint: 'OEM approval: submitted, waiting at the SIC step' },
-        { id: 'act.approveDPM', title: 'Awaiting DPM approval', value: act.mine.approveDPM, color: '#6366f1', icon: 'check', onClick: () => onGo('overview', { mine: 'approveDPM' }), hint: 'OEM approval: submitted, waiting at the DPM step' },
-        // Returned / exceptions
-        ...(currentPersona === 'PIC' ? [{ id: 'act.returnedToVendor', title: 'Returned to vendor', value: act.returnedToVendor, color: '#ea580c', icon: 'reply', onClick: () => onGo('overview', { ret: 'vendor' }), hint: `Activities returned to the vendor (by PIC ${act.returnedToVendorBy.PIC}, by SIC ${act.returnedToVendorBy.SIC})` }] : []),
-        ...(currentPersona === 'SIC' ? [{ id: 'act.returnedToPic', title: 'Returned to PIC', value: act.returnedToPic, color: '#ea580c', icon: 'reply', onClick: () => onGo('overview', { ret: 'pic' }), hint: 'Activities you (SIC) returned to the PIC' }] : []),
-        { id: 'act.delayReviews', title: 'Delay reviews', value: delayReviews, color: '#2563eb', icon: 'calendar-month', onClick: () => onGo('actions', { focus: 'delay' }), hint: 'Vendor delay reasons waiting for review' },
-      ]} />
-      <Segment id="ov-models" title="Models" icon="grid" className="min-w-[150px] flex-[1_1_150px]" tiles={[
-        { id: 'models.under', title: 'Under dev.', value: modelStats.under, color: '#2153f5', icon: 'tools', hint: 'Under development: models before SOP' },
-        { id: 'models.developed', title: 'Developed', value: modelStats.developed, color: '#10b981', icon: 'check', hint: 'Developed: models past SOP, up to SOP + 3 months' },
-      ]} />
+    <ExportSection id="mw-ov-kpis" label="Overview – scope, activities" className="flex flex-wrap items-stretch gap-3">
+      {sort.ids.map((cid) => {
+        const c = byId.get(cid)!
+        return (
+          <div key={cid} {...sort.itemProps(cid)} className={`${c.className} ${sortableCls}`}>
+            <Segment id={c.id} title={c.title} icon={c.icon} tiles={c.tiles} grip={<Grip {...sort.gripProps(cid, `${c.title} card`, 'horizontal')} className="-ml-1" />} />
+          </div>
+        )
+      })}
     </ExportSection>
   )
+}
+
+/** Resets the dragged order of the KPI cards (used by "Reset layout"). */
+export function useKpiCardsLayout() {
+  const { customized, reset } = useSortable('ov-kpi-cards', [])
+  return { customized, reset }
 }
 
 const PAGE_SIZES = [3, 6, 9] as const
@@ -299,7 +360,7 @@ const PAGE_SIZES = [3, 6, 9] as const
  * Model-wise cards: priority models (delayed or NG activities, most first), then the rest. One line (3 cards) shows
  * first; "More models" switches to pages of 3, 6 or 9 cards.
  */
-export function PriorityModels({ instances, parts, className = '', selected = [], onPick }: {
+export function PriorityModels({ instances, parts, className = '', selected = [], onPick, collapseKey = 'ov-priority-models' }: {
   instances: FilteredInstance[]
   parts: PartRecord[]
   className?: string
@@ -307,17 +368,19 @@ export function PriorityModels({ instances, parts, className = '', selected = []
   selected?: string[]
   /** Click on a card: filter the page's list to that model (click again to clear). */
   onPick: (model: string) => void
+  /** Where the collapsed state is remembered (My Parts keeps its own). */
+  collapseKey?: string
 }) {
   const stageOf = useModelStages(parts)
-  const [collapsed, toggle] = useCollapsed('ov-priority-models')
+  const [collapsed, toggle] = useCollapsed(collapseKey)
   const [paged, setPaged] = useState(false)
   const [pageSize, setPageSize] = useState<number>(6)
   const [page, setPage] = useState(0)
   const cards = useMemo(() => {
-    const byModel = new Map<string, { parts: Set<string>; Upcoming: number; Completed: number; Delayed: number; NG: number }>()
+    const byModel = new Map<string, { parts: Set<string>; Upcoming: number; Completed: number; Delayed: number; NG: number; 'Deviation pending': number }>()
     for (const p of parts) {
       if (stageOf.get(p.model) === 'past') continue
-      if (!byModel.has(p.model)) byModel.set(p.model, { parts: new Set(), Upcoming: 0, Completed: 0, Delayed: 0, NG: 0 })
+      if (!byModel.has(p.model)) byModel.set(p.model, { parts: new Set(), Upcoming: 0, Completed: 0, Delayed: 0, NG: 0, 'Deviation pending': 0 })
       byModel.get(p.model)!.parts.add(p.partNo)
     }
     for (const i of instances) {

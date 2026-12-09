@@ -28,27 +28,32 @@ import type {
   AuditEntry,
   HistoryTransferRequest,
   ProjectArchetype,
+  MasterList,
+  AttributeCatalogueEntry,
+  AppNotification,
 } from '../domain'
 import type { PersonaId } from './personaStore'
 import { makeEntryId, makeTemplateRowId, DELAY_REASON_OTHERS } from '../domain'
+import { withDashboardExtras } from '../mock/dashboardExtras'
+import { ATTRIBUTE_CATALOGUE } from '../mock/attributeCatalogue'
 import { syncArchetype } from '../domain/governance'
+import { mainPartOf } from '../domain/bundling'
 import { putBlob, deleteBlob, clearBlobs } from './docBlobs'
+import { newRowFor, startReview, reopenRows, rowStage } from '../engine/rowReview'
+import { reopenSubmittedCells, resolveEnteredBy, detectNotifyChanges, toChange, groupSubmit, groupDecide, canDecideGroup, groupFieldKeys, groupsToRepeat, groupRepeat, rowsToStart, rowsToWithdraw, carryRows, joinRows, uncarryRows, rowRuleFor, sendBackDue, approveAllowed, ruleExtra, deviationRequired, overrideEvents, overrideNotices, fieldMissing, openLoopMessage } from '../engine/rules'
+import { evaluateRules, validateSave, issuesForTouched } from '../engine/saveRules'
+import type { SaveIssue } from '../engine/saveRules'
+import { STORE_VERSION } from './migrate'
+import { SEED_MASTER_LISTS } from '../mock/ppRuleConfig'
 import { DEMO_TODAY, canMarkNotApplicable, canReverseNotApplicable } from '../features/scope'
 import {
   SEED_ACTIVITIES,
-  SEED_ENTRIES,
   SEED_MODELS,
   SEED_SECTIONS,
   SEED_MILESTONES,
   SEED_TEMPLATE_ROWS,
-  SEED_PIC_ASSIGNMENTS,
-  SEED_PART_EVENTS,
-  SEED_PART_RELEASES,
-  SEED_PART_ACKS,
-  SEED_DELAY_REASONS,
   SEED_VENDOR_INFO,
   SEED_VENDOR_VISITS,
-  MOCK_PART_LIST,
   SEED_ARCHETYPES,
   SEED_PROJECTS,
 } from '../mock'
@@ -56,11 +61,12 @@ import type { Project, InitiateProjectInput, InitiateResult, CloseResult } from 
 import { PROJECT_INITIATOR, nextProjectNo, projectOfModel, pruneProjects, validateInitiation } from '../domain/projects'
 import { cleanMrds } from '../domain/mrds'
 import { deriveMilestones } from '../domain/wbsTree'
-import { deriveTechnicalCategory } from '../domain/timelineCatalog'
 import { buildDemoData } from '../mock/demoParts'
+import { diffEntry, foldSave } from '../engine/changeLog'
 import {
   evaluateCalculatedFields,
   getMilestoneMrd,
+  ruleContext,
   getPicOn,
   getReleaseState,
   transitionEntry,
@@ -68,7 +74,29 @@ import {
   generateOverviewDashboardConfig
 } from '../engine'
 
-interface QAStoreState {
+export interface QAStoreState {
+  /** Governance: reusable lists of choices (e.g. Delay reasons) that dropdown fields take their options from. */
+  masterLists: MasterList[]
+  saveMasterList: (list: MasterList) => void
+  deleteMasterList: (id: string) => void
+  /** Governance: the fields each source system (ENOVIA, SAP, E-Doc, Regulatory App) can supply; the Builder picks from it. */
+  attributeCatalogue: AttributeCatalogueEntry[]
+  saveAttribute: (a: AttributeCatalogueEntry) => void
+  deleteAttribute: (system: string, key: string) => void
+  /** In-app notifications pushed when a notify-on-change field changes. */
+  notifications: AppNotification[]
+  /** The role opened the notification from the bell: it no longer shows for that role. */
+  readNotification: (id: string, persona: PersonaId) => void
+  /** Entry-level actions of the generic field-group review loop (C6). */
+  submitGroup: (templateRowId: string, partNo: string, groupId: string, persona: PersonaId, partialKeys?: string[], before?: Record<string, any>) => void
+  decideGroup: (templateRowId: string, partNo: string, groupId: string, decision: 'Accept' | 'Reject', persona: PersonaId, comment?: string) => string | undefined
+  /** Blocking problems of a save (field checks, sum rules, change reason, override remark) — the same step every save path and the store guard use. */
+  checkSave: (templateRowId: string, partNo: string, newValues: Record<string, any>, persona: string, opts?: { mandatory?: boolean; touchedOnly?: boolean }) => SaveIssue[]
+  /** Checks, then saves. Returns the blocking issues; an empty list means it was saved. Every screen that saves values uses this. */
+  saveChecked: (templateRowId: string, partNo: string, newValues: Record<string, any>, persona: string) => SaveIssue[]
+  /** Raises the activity's configured E-Doc deviation (C8) once, when its trigger holds. */
+  raiseConfiguredDeviation: (templateRowId: string, partNo: string, edocNumber: string, persona: PersonaId) => void
+
   activities: ActivityDefinition[]
   entries: ActivityEntry[]
   dashboards: DashboardConfig[]
@@ -104,10 +132,10 @@ interface QAStoreState {
   /** Governance: project archetypes (WBS templates). QA objects become Activity Builder activities. */
   archetypes: ProjectArchetype[]
   /** Create or update an archetype and sync its QA objects into activities (create / rename / checklist / retire). */
-  saveArchetype: (archetype: ProjectArchetype, opts?: { submit?: boolean }) => void
-  /** Admin: delete an archetype and retire its activities. Refused while projects use it. */
-  deleteArchetype: (id: string) => { ok: true } | { ok: false; reason: string }
+  saveArchetype: (archetype: ProjectArchetype) => void
   setArchetypeActive: (id: string, active: boolean) => void
+  /** Deletes an archetype that no project uses (else { ok: false }). Its Activity Builder activities are retired (work already built on them continues). */
+  deleteArchetype: (id: string) => { ok: boolean; reason?: string }
   /** Activity-to-activity dependencies, per technical category (Activity Dependencies module). */
   activityDependencies: ActivityDependency[]
   addActivityDependency: (dep: Omit<ActivityDependency, 'id'>) => void
@@ -173,6 +201,11 @@ interface QAStoreState {
    * successor. Creates the new part from the old one's attributes if it doesn't exist yet.
    * Records a 'Transferred' PartEvent. No-op if the old part is unknown or already superseded.
    */
+  /**
+   * SAP / ENOVIA feed: the part was deleted there (deleted = true) or activated again (false). Deleting hides the
+   * part from the work screens; reactivating brings it back with all its entries. Logged as a part event.
+   */
+  setPartSourceDeleted: (args: { partNos: string[]; deleted: boolean; system: 'SAP' | 'ENOVIA'; by: PersonaId; at?: string }) => void
   transferPart: (args: {
     fromPartNo: string
     toPartNo: string
@@ -276,6 +309,10 @@ interface QAStoreState {
   updateActivity: (id: string, activity: Partial<ActivityDefinition>) => void
   /** Retires the activity (sets `retired`). Template rows, entries and the dashboard are kept; there is no restore. */
   deleteActivity: (id: string) => void
+  /** Renames an activity everywhere: its definition, its open draft and its archetype WBS row. */
+  renameActivity: (id: string, name: string) => void
+  /** Inactive: off every work screen, data kept; active again brings it back. */
+  setActivityActive: (id: string, active: boolean) => void
 
   // Draft/Builder Actions
   saveDraft: (draft: BuilderDraft) => void
@@ -285,6 +322,8 @@ interface QAStoreState {
   // Entry Actions
   addEntry: (entry: ActivityEntry) => void
   updateEntry: (id: string, entry: Partial<ActivityEntry>) => void
+  /** Bundling: give a bundled part its own data for one activity (a copy of its main part's), or make it follow the main part again. */
+  setBundleOwn: (templateRowId: string, partNo: string, own: boolean, by: PersonaId) => void
   updateEntryValues: (
     templateRowId: string,
     partNo: string,
@@ -309,6 +348,17 @@ interface QAStoreState {
    * is pushed into vendorTimeline.history (for the strikethrough view) and a named history line is appended.
    * Creates the entry if missing.
    */
+  /**
+   * Vendor Planning: the vendor (or PIC / SIC / Admin on its behalf) submits planned dates for several part ×
+   * activity items at once. Unchanged dates are skipped; a changed date keeps the previous one in history.
+   * Returns how many were saved.
+   */
+  submitVendorPlan: (args: { items: { templateRowId: string; partNo: string; /** Planned start. */ start: string; /** Planned end. */ date: string; remark?: string; /** Outside the system planned window: needs the PIC's approval. */ outside?: boolean }[]; by: PersonaId; actorName?: string }) => number
+  /**
+   * PIC decides submitted planned dates (usually all of a part's at once): Approve, or Send back with a comment.
+   * Only items still Submitted change. Returns how many.
+   */
+  decideVendorPlans: (args: { items: { templateRowId: string; partNo: string }[]; decision: 'Approve' | 'Send back'; comment?: string; by: PersonaId; actorName?: string }) => number
   setVendorTimeline: (
     templateRowId: string,
     partNo: string,
@@ -397,77 +447,239 @@ interface QAStoreState {
   deleteDocument: (docId: string, by: PersonaId, byName: string) => boolean
   /** Put one activity back to its shipped definition (fields, rules, dashboard) and drop its builder draft. */
   restoreActivityDefault: (activityId: string) => void
-  /** TEMPORARY: replace all parts + entries with sample data built from the current activity fields. */
-  loadSampleParts: () => void
-  /** TEMPORARY: remove all parts and their activity data (leaves the activity list). */
-  unloadParts: () => void
 }
+
+/**
+ * The entry a bundled part edits on its own. If it still follows its main part, its own entry starts as a copy of the
+ * main part's (values, state, history) and is marked bundleOwn. Main parts and non-bundled parts: their entry as is.
+ */
+function ownBundleEntry(entries: ActivityEntry[], templateRowId: string, part: PartRecord, by?: string): ActivityEntry | undefined {
+  const id = makeEntryId(templateRowId, part.partNo)
+  const own = entries.find((e) => e.id === id)
+  const main = mainPartOf(part)
+  if (!main || own?.bundleOwn) return own
+  const src = entries.find((e) => e.id === makeEntryId(templateRowId, main))
+  if (!src) return undefined
+  const now = new Date().toISOString()
+  return {
+    ...src, id, partNo: part.partNo, bundleOwn: true,
+    history: [...src.history, { timestamp: now, persona: (by || 'System') as PersonaId, action: `Own data for this bundled part (copied from main part ${main})` }],
+    updatedAt: now,
+  }
+}
+
+/**
+ * The sample parts and their activity data (built from the seed activity fields): the app starts with them, and
+ * Reset brings them back.
+ */
+function sampleData() {
+  const d = buildDemoData(SEED_ACTIVITIES, SEED_TEMPLATE_ROWS, SEED_MODELS)
+  // Two sample PENDING history-transfer requests (Minda V1001 parts) so the SIC has something to approve.
+  const now = '2026-10-14T10:00:00Z'
+  const sampleHtx: HistoryTransferRequest[] = d.parts.some((p) => p.partNo === '31100-M74LD0')
+    ? [
+        {
+          id: 'htx-sample-1', fromPartNo: '31100-M74LD0', toPartNos: ['31100-M74LD1'], templateRowIds: [],
+          keepSourceActive: true, reason: 'ECN-2041 — carry headlamp LH history to RH', requestedBy: 'PIC',
+          requestedByName: 'Rahul Verma', requestedAt: now, status: 'Pending'
+        },
+        {
+          id: 'htx-sample-2', fromPartNo: '31100-M74LD0', toPartNos: ['35520-M68P00'], templateRowIds: [],
+          keepSourceActive: false, reason: 'Second sourcing — move history and retire the old number', requestedBy: 'PIC',
+          requestedByName: 'Suresh Nair', requestedAt: now, status: 'Pending'
+        }
+      ]
+    : []
+  // One sample part deleted in ENOVIA during development (shows under "Part Deleted"; its entries are kept).
+  const gone = d.parts.find((p) => p.partNo === '39100-M74F00')
+  const deletedAt = '2026-10-12T09:30:00Z'
+  return {
+    parts: gone ? d.parts.map((p) => (p.partNo === gone.partNo ? { ...p, sourceDeleted: { system: 'ENOVIA' as const, at: deletedAt } } : p)) : d.parts,
+    entries: d.entries,
+    // …and recalled from the vendor automatically, as the feed does.
+    partReleases: gone && getReleaseState(gone.partNo, d.partReleases, d.partAcks) !== 'Pending'
+      ? [...d.partReleases, {
+          id: `rel-${gone.partNo}-deleted`, partNo: gone.partNo, released: false, by: 'ENOVIA feed', byRole: 'Admin' as const,
+          // After the part's latest release record (so it is the one in force).
+          at: new Date(Math.max(Date.parse(deletedAt), ...d.partReleases.filter((r) => r.partNo === gone.partNo).map((r) => Date.parse(r.at) + 1000))).toISOString(),
+          comment: 'Recalled automatically: part deleted in ENOVIA',
+        }]
+      : d.partReleases,
+    partAcks: d.partAcks,
+    partEvents: gone ? [{ id: 'pe-sample-deleted', kind: 'Deleted' as const, partNo: gone.partNo, system: 'ENOVIA' as const, by: 'ENOVIA feed', byRole: 'Admin' as const, at: deletedAt }] : [],
+    picAssignments: [],
+    delayReasons: d.delayReasons,
+    models: d.models,
+    // Keep every In Execution project's models in the (rebuilt) model master.
+    projects: pruneProjects(SEED_PROJECTS, d.models),
+    documents: [],
+    historyTransferRequests: sampleHtx,
+    notifications: [],
+    auditLog: []
+  }
+}
+const SAMPLE = sampleData()
 
 export const useQAStore = create<QAStoreState>()(
   persist(
     (set, get) => ({
+      masterLists: SEED_MASTER_LISTS,
+      attributeCatalogue: ATTRIBUTE_CATALOGUE,
+      saveAttribute: (a) =>
+        set((state) => ({ attributeCatalogue: state.attributeCatalogue.some((x) => x.system === a.system && x.key === a.key) ? state.attributeCatalogue.map((x) => (x.system === a.system && x.key === a.key ? a : x)) : [...state.attributeCatalogue, a] })),
+      deleteAttribute: (system, key) =>
+        set((state) => {
+          // An attribute a field still fetches cannot be deleted.
+          const inUse = state.activities.some((act) => act.fields.some((f) => f.source === system && (f as { fetchedAttributeKey?: string }).fetchedAttributeKey === key))
+          return inUse ? {} : { attributeCatalogue: state.attributeCatalogue.filter((x) => !(x.system === system && x.key === key)) }
+        }),
+      saveMasterList: (list) =>
+        set((state) => ({ masterLists: state.masterLists.some((l) => l.id === list.id) ? state.masterLists.map((l) => (l.id === list.id ? list : l)) : [...state.masterLists, list] })),
+      deleteMasterList: (id) =>
+        set((state) => {
+          // A list that a field still uses cannot be deleted (the Governance page shows which fields use it).
+          const inUse = state.activities.some((a) => a.fields.some((f) => f.optionsFrom === id || f.reasonRemark?.listId === id))
+          return inUse ? {} : { masterLists: state.masterLists.filter((l) => l.id !== id) }
+        }),
+      checkSave: (templateRowId, partNo, newValues, persona, opts) => {
+        const state = get()
+        const row = state.templateRows.find((r) => r.id === templateRowId)
+        const activity = row ? state.activities.find((a) => a.id === row.activityId) : undefined
+        const part = state.parts.find((p) => p.partNo === partNo)
+        if (!row || !activity || !part) return []
+        const entry = state.entries.find((e) => e.id === makeEntryId(templateRowId, partNo))
+        const model = state.models.find((m) => m.name === part.model)
+        const extra = ruleContext(activity, row, part, entry, model)
+        const merged = { ...(entry?.values ?? {}), ...newValues }
+        // Conditional "Entered by": who owes each field follows the values being saved.
+        const all = validateSave(resolveEnteredBy(activity, merged, extra), entry, merged, part, extra, { persona, changedKeys: Object.keys(newValues), mandatory: opts?.mandatory }).issues
+        return opts?.touchedOnly === false ? all.filter((i) => i.severity === 'block') : issuesForTouched(all, Object.keys(newValues))
+      },
+      saveChecked: (templateRowId, partNo, newValues, persona) => {
+        const issues = get().checkSave(templateRowId, partNo, newValues, persona)
+        if (issues.length === 0) get().updateEntryValues(templateRowId, partNo, newValues, persona as PersonaId)
+        return issues
+      },
+      submitGroup: (templateRowId, partNo, groupId, persona, partialKeys, before) =>
+        set((state) => {
+          const entryId = makeEntryId(templateRowId, partNo)
+          const entry = state.entries.find((e) => e.id === entryId)
+          const row = state.templateRows.find((r) => r.id === templateRowId)
+          const activity = row ? state.activities.find((a) => a.id === row.activityId) : undefined
+          const g = activity?.groupReviews?.find((x) => x.id === groupId)
+          if (!entry || !activity || !g || !row) return {}
+          // A full round cannot be sent with a mandatory field of the loop empty (e.g. the Non-OT reason + remark).
+          if (!partialKeys?.length) {
+            const part = state.parts.find((p) => p.partNo === partNo)
+            const model = part ? state.models.find((m) => m.name === part.model) : undefined
+            const { values: v, states } = evaluateRules(activity, { ...entry.values }, part, ruleContext(activity, row, part, entry, model))
+            const missing = activity.fields.filter((f) => groupFieldKeys(activity, g).includes(f.key) && states[f.key]?.visible && states[f.key]?.mandatory && fieldMissing(f, v[f.key]))
+            if (missing.length > 0) return {}
+          }
+          const now = new Date().toISOString()
+          const snap = Object.fromEntries(groupFieldKeys(activity, g).map((k) => [k, entry.values[k]]))
+          const next = groupSubmit(entry.groupReviews?.[groupId], snap, persona, now, partialKeys, before)
+          const round = next.rounds.length
+          const log = { timestamp: now, persona, action: `${g.label}: round ${round} sent to ${g.reviewerRole} for review${partialKeys?.length ? ' (changed field only)' : ''}` }
+          const entries = state.entries.map((e) => (e.id === entryId ? { ...e, groupReviews: { ...(e.groupReviews ?? {}), [groupId]: next }, history: [...e.history, log], updatedAt: now, updatedBy: persona } : e))
+          const note: AppNotification = { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [g.reviewerRole], partNo, rowId: templateRowId, activityId: activity.id, title: `${g.label}: review needed`, detail: `Round ${round} submitted by ${persona}` }
+          const audit = { id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, persona, actorName: persona, action: 'Review round submitted', partNo, activityId: activity.id, templateRowId, detail: `${g.label}, round ${round}` }
+          return { entries, notifications: [...state.notifications, note], auditLog: [...state.auditLog, audit] }
+        }),
+      decideGroup: (templateRowId, partNo, groupId, decision, persona, comment) => {
+        let error: string | undefined
+        set((state) => {
+          const entryId = makeEntryId(templateRowId, partNo)
+          const entry = state.entries.find((e) => e.id === entryId)
+          const row = state.templateRows.find((r) => r.id === templateRowId)
+          const activity = row ? state.activities.find((a) => a.id === row.activityId) : undefined
+          const g = activity?.groupReviews?.find((x) => x.id === groupId)
+          const cur = entry?.groupReviews?.[groupId]
+          if (!entry || !activity || !g || !cur) return {}
+          if (!canDecideGroup(g, cur, persona)) { error = 'You cannot decide this review.'; return {} }
+          if (decision === 'Reject' && g.rejectCommentRequired && !comment?.trim()) { error = 'A comment is required to reject.'; return {} }
+          const now = new Date().toISOString()
+          const res = groupDecide(g, cur, decision, persona, now, comment?.trim())
+          let values = res.restore ? { ...entry.values, ...res.restore } : entry.values
+          // "On Accept, clear …" (a full round only): the owner enters these afresh; the old value is kept struck through.
+          let fieldHistory = entry.fieldHistory
+          const fullRound = !cur.rounds[cur.rounds.length - 1]?.partialKeys?.length
+          if (decision === 'Accept' && fullRound && g.onAccept?.clearFields?.length) {
+            values = { ...values }
+            fieldHistory = { ...(fieldHistory ?? {}) }
+            for (const k of g.onAccept.clearFields) {
+              if (values[k] === undefined || values[k] === '') continue
+              fieldHistory[k] = [...(fieldHistory[k] ?? []), { value: values[k], at: now, by: persona, reason: `${g.label} accepted — to be entered again` }]
+              delete values[k]
+            }
+          }
+          const log = { timestamp: now, persona, action: `${g.label}: round ${cur.rounds.length} ${decision === 'Accept' ? 'accepted' : 'rejected'}${comment?.trim() ? ' — ' + comment.trim() : ''}` }
+          const entries = state.entries.map((e) => (e.id === entryId ? { ...e, values, fieldHistory, groupReviews: { ...(e.groupReviews ?? {}), [groupId]: res.state }, history: [...e.history, log], updatedAt: now, updatedBy: persona } : e))
+          const note: AppNotification = { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [g.fillerRole], partNo, rowId: templateRowId, activityId: activity.id, title: `${g.label}: ${decision === 'Accept' ? 'accepted' : 'rejected'}`, detail: comment?.trim() || `Round ${cur.rounds.length} ${decision === 'Accept' ? 'accepted' : 'rejected'} by ${persona}` }
+          const audit = { id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, persona, actorName: persona, action: `Review ${decision === 'Accept' ? 'accepted' : 'rejected'}`, partNo, activityId: activity.id, templateRowId, detail: `${g.label}, round ${cur.rounds.length}${comment?.trim() ? ': ' + comment.trim() : ''}` }
+          return { entries, notifications: [...state.notifications, note], auditLog: [...state.auditLog, audit] }
+        })
+        return error
+      },
+      raiseConfiguredDeviation: (templateRowId, partNo, edocNumber, persona) => {
+        const state = get()
+        const row = state.templateRows.find((r) => r.id === templateRowId)
+        const activity = row ? state.activities.find((a) => a.id === row.activityId) : undefined
+        const entry = state.entries.find((e) => e.id === makeEntryId(templateRowId, partNo))
+        const part = state.parts.find((p) => p.partNo === partNo)
+        if (!row || !activity?.deviation || !part) return
+        // Deviation setting: no approval chain → only the E-Doc number is kept on the entry.
+        if (activity.deviation.approvalChain === false) return
+        const model = state.models.find((m) => m.name === part.model)
+        const extra = ruleExtra(activity, entry, { mrd: getMilestoneMrd(model, row.milestoneId), part })
+        if (!deviationRequired(activity, entry?.values ?? {}, extra)) return
+        if (entry?.deviations?.some((d) => d.edocNumber === edocNumber && d.status === 'In progress')) return
+        get().addDeviation(templateRowId, partNo, { title: activity.deviation.title, description: activity.deviation.message, edocNumber }, persona)
+      },
       activities: SEED_ACTIVITIES,
-      entries: SEED_ENTRIES,
-      dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => generateDashboardConfig(act))],
-      models: SEED_MODELS,
+      dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => withDashboardExtras(generateDashboardConfig(act)))],
       sections: SEED_SECTIONS,
       milestones: SEED_MILESTONES,
       templateRows: SEED_TEMPLATE_ROWS,
-      picAssignments: SEED_PIC_ASSIGNMENTS,
-      parts: MOCK_PART_LIST.map((p) => ({ ...p, origin: 'SAP' as const, technicalCategory: deriveTechnicalCategory(p) })),
-      documents: [],
-      auditLog: [],
-      historyTransferRequests: [],
-      partEvents: SEED_PART_EVENTS,
-      partReleases: SEED_PART_RELEASES,
-      partAcks: SEED_PART_ACKS,
-      delayReasons: SEED_DELAY_REASONS,
+      // The sample parts with their activity data, releases, delay reasons, models and projects.
+      ...SAMPLE,
       crossDashboards: [],
       activityDependencies: [],
       archetypes: SEED_ARCHETYPES,
-      projects: SEED_PROJECTS,
       vendorInfo: SEED_VENDOR_INFO,
       vendorVisits: SEED_VENDOR_VISITS,
       drafts: [],
       savedViews: [],
 
-      saveArchetype: (archetype, opts) =>
+      saveArchetype: (archetype) =>
         set((state) => {
           const previous = state.archetypes.find((a) => a.id === archetype.id)
           const r = syncArchetype(archetype, previous, state.activities, state.drafts)
-          const wasSubmitted = !!previous && previous.status !== 'Draft'
-          let next: ProjectArchetype = { ...r.archetype, version: previous?.version ?? 1, versions: previous?.versions ?? [] }
-          if (opts?.submit || wasSubmitted) {
-            // Submitting (or saving an already submitted archetype) publishes it. An edit of a submitted archetype is a
-            // new version; the old structure is kept so running projects stay on it.
-            next = { ...next, status: 'Submitted' }
-            const changed = JSON.stringify(r.archetype.wbs) !== JSON.stringify(previous!.wbs) || r.archetype.description !== previous!.description
-            if (wasSubmitted && changed) {
-              next.version = (previous!.version ?? 1) + 1
-              next.versions = [...(previous!.versions ?? []), { version: previous!.version ?? 1, submittedAt: new Date().toISOString(), wbs: previous!.wbs }]
-            }
-          } else next = { ...next, status: 'Draft' }
-          const archetypes = previous ? state.archetypes.map((a) => (a.id === archetype.id ? next : a)) : [...state.archetypes, next]
           return {
-            archetypes,
+            archetypes: previous
+              ? state.archetypes.map((a) => (a.id === archetype.id ? r.archetype : a))
+              : [...state.archetypes, r.archetype],
             activities: r.activities,
             drafts: r.drafts,
             // Milestones are defined per archetype; the shared list (filters, dashboards) follows them.
-            milestones: deriveMilestones(archetypes),
+            milestones: deriveMilestones(previous
+              ? state.archetypes.map((a) => (a.id === archetype.id ? r.archetype : a))
+              : [...state.archetypes, r.archetype]),
           }
         }),
       deleteArchetype: (id) => {
         const st = get()
-        const arc = st.archetypes.find((a) => a.id === id)
-        if (!arc) return { ok: false, reason: 'Archetype not found.' }
+        if (!st.archetypes.some((a) => a.id === id)) return { ok: false, reason: 'Archetype not found.' }
         const used = st.projects.filter((p) => p.archetypeId === id).length
-        if (used > 0) return { ok: false, reason: `${used} project${used === 1 ? ' uses' : 's use'} this archetype. Mark it inactive instead.` }
-        const ids = new Set(arc.wbs.map((o) => o.activityId).filter(Boolean))
-        const archetypes = st.archetypes.filter((a) => a.id !== id)
-        set({
-          archetypes,
-          activities: st.activities.map((a) => (ids.has(a.id) ? { ...a, retired: true } : a)),
-          milestones: deriveMilestones(archetypes),
+        if (used > 0) return { ok: false, reason: `${used} project${used === 1 ? ' is' : 's are'} initiated from this archetype. Mark it inactive instead.` }
+        set((state) => {
+          const archetypes = state.archetypes.filter((a) => a.id !== id)
+          return {
+            archetypes,
+            activities: state.activities.map((x) => (x.archetypeId === id ? { ...x, retired: true } : x)),
+            drafts: state.drafts.filter((d) => d.archetypeId !== id),
+            milestones: archetypes.length ? deriveMilestones(archetypes) : state.milestones,
+          }
         })
         return { ok: true }
       },
@@ -667,7 +879,8 @@ export const useQAStore = create<QAStoreState>()(
           if (by !== 'SectionAdmin' && by !== 'Admin' && by !== 'PIC') return {} // dummy parts are raised by the Department Co-ordinator, the PIC or Admin
           if (!partNo || state.parts.some((p) => p.partNo === partNo)) return {}
           const now = new Date().toISOString()
-          const newPart: PartRecord = { ...part, partNo, origin: 'Manual', createdBy: by, createdAt: now }
+          // Received today (the demo date): the PIC's 7-day release clock starts now.
+          const newPart: PartRecord = { ...part, partNo, origin: 'Manual', createdBy: by, createdAt: now, receivedAt: DEMO_TODAY }
           const event: PartEvent = {
             id: `evt-created-${partNo}-${state.partEvents.length + 1}`,
             kind: 'Created',
@@ -680,6 +893,36 @@ export const useQAStore = create<QAStoreState>()(
           return { parts: [...state.parts, newPart], partEvents: [...state.partEvents, event] }
         }),
 
+      setPartSourceDeleted: ({ partNos, deleted, system, by, at }) =>
+        set((state) => {
+          const when = at ?? new Date().toISOString()
+          const changed = state.parts.filter((p) => partNos.includes(p.partNo) && !!p.sourceDeleted !== deleted)
+          if (changed.length === 0) return {}
+          const ids = new Set(changed.map((p) => p.partNo))
+          // Deleting recalls the part from the vendor (if it was released). Reactivated parts stay recalled: the PIC
+          // reviews them and releases them again.
+          const recalls: PartRelease[] = deleted
+            ? changed
+                .filter((p) => getReleaseState(p.partNo, state.partReleases, state.partAcks) !== 'Pending')
+                .map((p, n) => ({
+                  id: `rel-${p.partNo}-${state.partReleases.filter((r) => r.partNo === p.partNo).length + 1 + n}`,
+                  partNo: p.partNo, released: false, by: `${system} feed`, byRole: by,
+                  at: new Date(Math.max(Date.parse(when), ...state.partReleases.filter((r) => r.partNo === p.partNo).map((r) => Date.parse(r.at) + 1000))).toISOString(),
+                  comment: `Recalled automatically: part deleted in ${system}`,
+                }))
+            : []
+          return {
+            parts: state.parts.map((p) => (ids.has(p.partNo) ? { ...p, sourceDeleted: deleted ? { system, at: when } : undefined } : p)),
+            partReleases: recalls.length ? [...state.partReleases, ...recalls] : state.partReleases,
+            partEvents: [
+              ...state.partEvents,
+              ...changed.map((p, n): PartEvent => ({
+                id: `pe-${Date.now().toString(36)}-${n}`, kind: deleted ? 'Deleted' : 'Reactivated', partNo: p.partNo, system,
+                by: `${system} feed`, byRole: by, at: when,
+              })),
+            ],
+          }
+        }),
       transferPart: ({ fromPartNo, toPartNo, newPartName, by, actorName, reason }) =>
         set((state) => {
           const from = state.parts.find((p) => p.partNo === fromPartNo)
@@ -909,7 +1152,6 @@ export const useQAStore = create<QAStoreState>()(
           no: nextProjectNo(state.projects),
           name: input.name.trim(),
           archetypeId: input.archetypeId,
-          archetypeVersion: state.archetypes.find((a) => a.id === input.archetypeId)?.version ?? 1,
           master: input.master as Project['master'],
           modelNames,
           status: 'InExecution',
@@ -1030,10 +1272,29 @@ export const useQAStore = create<QAStoreState>()(
           )
         })),
 
+      // Delete: the activity is retired (off every screen, not restorable) and its archetype WBS row removed, so saving the
+      // archetype again does not bring it back. Its entries stay in the store (audit), unused.
       deleteActivity: (id) =>
         set((state) => ({
-          activities: state.activities.map((act) => (act.id === id ? { ...act, retired: true } : act))
+          activities: state.activities.map((act) => (act.id === id ? { ...act, retired: true } : act)),
+          archetypes: state.archetypes.map((a) => (a.wbs.some((o) => o.activityId === id) ? { ...a, wbs: a.wbs.filter((o) => o.activityId !== id) } : a)),
+          drafts: state.drafts.filter((d) => d.sourceId !== id)
         })),
+      readNotification: (id, persona) =>
+        set((s) => ({ notifications: s.notifications.map((n) => (n.id === id && !(n.readBy ?? []).includes(persona) ? { ...n, readBy: [...(n.readBy ?? []), persona] } : n)) })),
+      renameActivity: (id, name) =>
+        set((state) => {
+          const n = name.trim()
+          if (!n) return {}
+          return {
+            activities: state.activities.map((a) => (a.id === id ? { ...a, name: n } : a)),
+            drafts: state.drafts.map((d) => (d.sourceId === id ? { ...d, name: n } : d)),
+            // The archetype's WBS row carries the name too (saving the archetype pushes it to the activity).
+            archetypes: state.archetypes.map((a) => (a.wbs.some((o) => o.activityId === id) ? { ...a, wbs: a.wbs.map((o) => (o.activityId === id ? { ...o, name: n } : o)) } : a))
+          }
+        }),
+      setActivityActive: (id, active) =>
+        set((state) => ({ activities: state.activities.map((a) => (a.id === id ? { ...a, inactive: active ? undefined : true } : a)) })),
 
       // Draft/Builder Actions
       saveDraft: (draft) =>
@@ -1096,8 +1357,9 @@ export const useQAStore = create<QAStoreState>()(
                 section: sec.id,
                 activityId: targetId,
                 milestoneId: trial,
-                startOffset: -23,
-                endOffset: 3,
+                // The Builder's planned window (Timeline step); the old default only for an activity published without one.
+                startOffset: publishedActivity.defaultWindow?.startOffset ?? -23,
+                endOffset: publishedActivity.defaultWindow?.endOffset ?? 3,
               })),
             ]
           }
@@ -1123,13 +1385,40 @@ export const useQAStore = create<QAStoreState>()(
           )
         })),
 
+      setBundleOwn: (templateRowId, partNo, own, by) =>
+        set((state) => {
+          const part = state.parts.find((p) => p.partNo === partNo)
+          const main = mainPartOf(part)
+          if (!part || !main) return {}
+          const id = makeEntryId(templateRowId, partNo)
+          if (own) {
+            const e = ownBundleEntry(state.entries, templateRowId, part, by)
+            if (!e) {
+              // The main part has nothing yet: start an empty draft of this part's own.
+              const row = state.templateRows.find((r) => r.id === templateRowId)
+              if (!row) return {}
+              const now = new Date().toISOString()
+              const fresh: ActivityEntry = { id, templateRowId, activityId: row.activityId, partNo, values: {}, validationState: 'Draft', currentStepIndex: 0, bundleOwn: true,
+                history: [{ timestamp: now, persona: by, action: `Own data for this bundled part (main part ${main})` }], updatedAt: now, updatedBy: by }
+              return { entries: [...state.entries.filter((x) => x.id !== id), fresh] }
+            }
+            return { entries: state.entries.some((x) => x.id === id) ? state.entries.map((x) => (x.id === id ? e : x)) : [...state.entries, e] }
+          }
+          const now = new Date().toISOString()
+          return {
+            entries: state.entries.map((x) => (x.id === id
+              ? { ...x, bundleOwn: false, history: [...x.history, { timestamp: now, persona: by, action: `Follows main part ${main} again` }], updatedAt: now, updatedBy: by }
+              : x)),
+          }
+        }),
       updateEntryValues: (templateRowId, partNo, newValues, currentPersona) =>
         set((state) => {
           const entryId = makeEntryId(templateRowId, partNo)
-          const existingEntry = state.entries.find((e) => e.id === entryId)
           const row = state.templateRows.find((r) => r.id === templateRowId)
           const activity = row ? state.activities.find((a) => a.id === row.activityId) : undefined
           const part = state.parts.find((p) => p.partNo === partNo)
+          // A bundled part that followed its main part gets its own data from here on, starting from the main part's.
+          const existingEntry = part ? ownBundleEntry(state.entries, templateRowId, part, currentPersona) : state.entries.find((e) => e.id === entryId)
 
           if (!row || !activity || !part) return {}
           if (part.supersededBy) return {} // Superseded part is read-only; work on the new part
@@ -1140,15 +1429,28 @@ export const useQAStore = create<QAStoreState>()(
             ...(existingEntry?.values || {}),
             ...newValues
           }
+          // Tables that keep a history per row (FieldDefinition.logRows): stamp who changed which cells, and when.
+          for (const f of activity.fields) {
+            if (!f.logRows || !(f.key in newValues) || !Array.isArray(mergedValues[f.key])) continue
+            const before: Record<string, any>[] = Array.isArray(existingEntry?.values?.[f.key]) ? existingEntry!.values[f.key] : []
+            const at = new Date().toISOString()
+            mergedValues[f.key] = (mergedValues[f.key] as Record<string, any>[]).map((r, i) => {
+              const old = before[i] ?? {}
+              // Calculated cells follow the others (not logged); a split header names its side ("Inspection status · PIC").
+              const changed = (f.columns ?? []).filter((c) => !c.calc && JSON.stringify(r?.[c.key] ?? '') !== JSON.stringify(old[c.key] ?? '')).map((c) => (c.group ? `${c.group} · ${c.label}` : c.label))
+              const log = Array.isArray(old._log) ? old._log : []
+              return changed.length ? { ...r, _log: [...log, { at, by: currentPersona || 'Admin', cells: changed }] } : { ...r, _log: log.length ? log : r?._log }
+            })
+          }
 
           // Evaluate calculated fields using the pure engine
           const model = state.models.find((m) => m.name === part.model)
-          const calculatedValues = evaluateCalculatedFields(
-            activity,
-            mergedValues,
-            part,
-            getMilestoneMrd(model, row.milestoneId)
-          )
+          const rctx = ruleContext(activity, row, part, existingEntry, model)
+          // Final guard: a blocking rule failure on a field this save touches refuses the save, whichever screen sent it.
+          const touched = new Set(Object.keys(newValues))
+          const blocked = issuesForTouched(validateSave(activity, existingEntry, mergedValues, part, rctx, { persona: currentPersona || 'Admin', changedKeys: [...touched] }).issues, touched)
+          if (blocked.length > 0) return {}
+          const calculatedValues = evaluateCalculatedFields(activity, mergedValues, part, rctx.mrd, undefined, rctx)
 
           let updatedEntry: ActivityEntry
           const now = new Date().toISOString()
@@ -1167,6 +1469,7 @@ export const useQAStore = create<QAStoreState>()(
               templateRowId,
               activityId,
               partNo,
+              ...(mainPartOf(part) ? { bundleOwn: true } : {}),
               values: calculatedValues,
               validationState: 'Draft',
               currentStepIndex: 0,
@@ -1183,6 +1486,29 @@ export const useQAStore = create<QAStoreState>()(
             }
           }
 
+          // History: what this save changed, line by line (one entry per save; a Submit right after carries it).
+          {
+            const lines = diffEntry(activity, existingEntry?.values, calculatedValues, actor)
+            if (lines.length > 0) {
+              const actorName = actor === 'PIC' ? getPicOn(part, state.picAssignments, DEMO_TODAY).name || undefined : undefined
+              updatedEntry = { ...updatedEntry, history: [...updatedEntry.history, { timestamp: now, persona: actor as any, actorName, action: 'Saved', changes: lines }] }
+            }
+          }
+
+          // Rows sent on their own (RowReview.sendEachRow): their first reviewer hears of them at once.
+          let sentNotes: AppNotification[] = []
+          for (const f of activity.fields) {
+            const rv = f.rowReview
+            if (!rv?.sendEachRow) continue
+            const before: Record<string, any>[] = Array.isArray(existingEntry?.values?.[f.key]) ? existingEntry!.values[f.key] : []
+            const after: Record<string, any>[] = Array.isArray(calculatedValues[f.key]) ? calculatedValues[f.key] : []
+            const sent = after.filter((r, i) => rowStage(r, rv) === 0 && rowStage(before[i] ?? {}, rv) < 0)
+            if (sent.length === 0) continue
+            const noun = f.rowNoun ?? 'row'
+            const nos = sent.map((r) => r.point_no ?? r._sl).filter((x) => x !== undefined && x !== '').join(', ')
+            sentNotes = [...sentNotes, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [rv.stages[0].role], partNo, rowId: templateRowId, activityId, title: `${activity.name}: ${sent.length} ${noun}${sent.length === 1 ? '' : 's'} to decide`, detail: `Sent by ${actor}${nos ? ` (#${nos})` : ''}` }]
+          }
+
           // Merge field metadata/status
           if (!updatedEntry.fieldMeta) {
             updatedEntry.fieldMeta = {}
@@ -1194,6 +1520,139 @@ export const useQAStore = create<QAStoreState>()(
             }
           }
 
+          // C4: a notify-on-change field replaced after its first save keeps the old value (struck through in the form),
+          // is written to the audit log and pushes a notification to the configured roles.
+          // Compared with the stored values as calculated now (a calculated field may not be stored yet, e.g. seeded entries).
+          const beforeValues = existingEntry?.values && activity.fields.some((f) => f.notifyOnChange && f.source === 'calculated')
+            ? evaluateCalculatedFields(activity, existingEntry.values, part, rctx.mrd, undefined, rctx)
+            : existingEntry?.values
+          const changes = detectNotifyChanges(activity, beforeValues, calculatedValues)
+          let notifications = [...state.notifications, ...sentNotes]
+          let auditLog = state.auditLog
+          if (changes.length > 0) {
+            const hist = { ...(updatedEntry.fieldHistory ?? {}) }
+            const newNotes: AppNotification[] = []
+            const newAudit: AuditEntry[] = []
+            for (const c of changes) {
+              hist[c.field.key] = [...(hist[c.field.key] ?? []), toChange(c.from, actor, now, (newValues as any)[`${c.field.key}__reason`])]
+              const stamp = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+              newNotes.push({ id: `ntf-${stamp}`, at: now, roles: c.roles, partNo, rowId: templateRowId, activityId, title: `${c.field.label}: ${String(c.to ?? '(cleared)')}`, detail: `was ${String(c.from)} · changed by ${actor}` })
+              newAudit.push({ id: `aud-${stamp}`, at: now, persona: (currentPersona || 'Admin') as PersonaId, actorName: actor, action: 'Field changed', partNo, activityId, templateRowId, detail: `${c.field.label}: ${String(c.from)} → ${String(c.to ?? '(cleared)')}` })
+            }
+            // The change itself is in the save's History entry (above).
+            updatedEntry = { ...updatedEntry, fieldHistory: hist }
+            notifications = [...notifications, ...newNotes]
+            auditLog = [...auditLog, ...newAudit]
+          }
+
+          // C5: every override that was set, changed or cleared (by a person or by a rule) is audited and kept in history.
+          const ovs = overrideEvents(activity, existingEntry?.values, calculatedValues, Object.keys(newValues))
+          if (ovs.length > 0) {
+            const hist = { ...(updatedEntry.fieldHistory ?? {}) }
+            const ovAudit: AuditEntry[] = []
+            for (const o of ovs) {
+              const hk = `${o.field.key}__override`
+              const remark = String(calculatedValues[`${o.field.key}__override_remark`] ?? newValues[`${o.field.key}__override_remark`] ?? '').trim()
+              if (o.kind !== 'set') hist[hk] = [...(hist[hk] ?? []), toChange(o.from, o.by === 'system' ? 'System' : actor, now, o.kind === 'cleared' ? (o.by === 'system' ? 'Cleared by rule: override no longer allowed' : remark || undefined) : remark || undefined)]
+              ovAudit.push({
+                id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+                at: now,
+                persona: (o.by === 'system' ? 'Admin' : currentPersona || 'Admin') as PersonaId,
+                actorName: o.by === 'system' ? 'System' : actor,
+                action: `Override ${o.kind}`,
+                partNo,
+                activityId,
+                templateRowId,
+                detail: `${o.field.label}: system value ${String(o.systemValue ?? '(blank)')}; override ${String(o.from ?? '(none)')} → ${String(o.to ?? '(cleared)')}${remark ? '; remark: ' + remark : ''}${o.by === 'system' ? ' (cleared by rule)' : ''}`
+              })
+            }
+            updatedEntry = { ...updatedEntry, fieldHistory: hist, history: [...updatedEntry.history, ...ovs.map((o) => ({ timestamp: now, persona: (o.by === 'system' ? 'System' : actor) as any, action: `${o.field.label} override ${o.kind}` }))] }
+            auditLog = [...auditLog, ...ovAudit]
+            // Override setting "notify": tell the configured roles, with the fields the Admin chose (e.g. reason + remark).
+            const ovNotes: AppNotification[] = overrideNotices(activity, ovs, calculatedValues, actor).map((n) => ({
+              id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: n.roles, partNo, rowId: templateRowId, activityId, title: n.title, detail: n.detail
+            }))
+            notifications = [...notifications, ...ovNotes]
+          }
+
+          // "Run again when …" (e.g. re-verification NG): the accepted loop closes its cycle and opens a new one, with its
+          // fields empty for the filler; the closed cycle stays on the entry (read-only).
+          const repeating = groupsToRepeat(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+          if (repeating.length > 0) {
+            let vals = updatedEntry.values
+            const groupReviews = { ...(updatedEntry.groupReviews ?? {}) }
+            const logs: typeof updatedEntry.history = []
+            for (const g of repeating) {
+              const r = groupRepeat(activity, g, groupReviews[g.id], vals, actor, now)
+              vals = r.values
+              groupReviews[g.id] = r.state
+              const n = r.state.cycles!.length + 1
+              logs.push({ timestamp: now, persona: actor as any, action: `${g.label}: cycle ${n} opened` })
+              notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [g.fillerRole], partNo, rowId: templateRowId, activityId, title: `${g.label}: cycle ${n}`, detail: `To be entered again (cycle ${n})` }]
+            }
+            vals = evaluateCalculatedFields(activity, vals, part, rctx.mrd, undefined, { ...rctx, groupState: groupReviews })
+            updatedEntry = { ...updatedEntry, values: vals, groupReviews, history: [...updatedEntry.history, ...logs] }
+          }
+
+          // "Start a new row when …" (e.g. a cycle closed as Open → the next cycle; Re-PPVT → fresh PPVT results): one
+          // empty row per table, decided on the saved values; a table with `sendBack` returns the form to its filler.
+          // Accepted rows the reviewer judged not done go back to the filler (RowReview.reopenWhen).
+          {
+            const reopened = reopenRows(activity, updatedEntry.values, rowRuleFor(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews }))
+            if (reopened !== updatedEntry.values) updatedEntry = { ...updatedEntry, values: evaluateCalculatedFields(activity, reopened, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews }) }
+          }
+          // A started row nobody filled is withdrawn once its keep condition stops holding (nextRow.keepWhile).
+          const withdrawing = rowsToWithdraw(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+          if (withdrawing.length > 0) {
+            let vals = { ...updatedEntry.values }
+            for (const f of withdrawing) {
+              const n = (vals[f.key] as unknown[]).length
+              vals[f.key] = (vals[f.key] as unknown[]).slice(0, -1)
+              vals = uncarryRows(f, vals, n, activity.fields.find((x) => x.key === f.nextRow?.carry?.table))
+            }
+            vals = evaluateCalculatedFields(activity, vals, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
+            updatedEntry = { ...updatedEntry, values: vals, history: [...updatedEntry.history, ...withdrawing.map((f) => ({ timestamp: now, persona: actor as any, action: `${f.label}: ${f.rowNoun ?? 'row'} withdrawn (waiting for the corrected points)` }))] }
+          }
+          const starting = rowsToStart(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+          if (starting.length > 0) {
+            let vals = { ...updatedEntry.values }
+            // A started row carries the cells the system fills (e.g. its target date from the latest correction timeline).
+            for (const f of starting) {
+              vals[f.key] = [...(Array.isArray(vals[f.key]) ? vals[f.key] : []), newRowFor(f, 'System', updatedEntry.values)]
+              // Round n closes: its open items carry into round n + 1 (nextRow.carry).
+              vals = carryRows(activity, f, vals, { ...rctx, groupState: updatedEntry.groupReviews })
+            }
+            vals = evaluateCalculatedFields(activity, vals, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
+            const back = starting.find((f) => f.nextRow!.sendBack)
+            const sendBack = !!back && (updatedEntry.validationState === 'Submitted' || updatedEntry.validationState === 'Approved')
+            const logs = starting.map((f) => ({ timestamp: now, persona: actor as any, action: `${f.label}: ${f.rowNoun ?? 'row'} ${(vals[f.key] as unknown[]).length} started` }))
+            if (sendBack) {
+              logs.push({ timestamp: now, persona: actor as any, action: 'Sent back', comment: back!.nextRow!.sendBack } as any)
+              const filler = back!.enteredBy && back!.enteredBy !== 'System' ? back!.enteredBy : 'Vendor'
+              notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [filler], partNo, rowId: templateRowId, activityId, title: `${activity.name}: sent back`, detail: back!.nextRow!.sendBack! }]
+            }
+            // Started during the filler's own work (draft / sent back): their Submit returns the form to them (see below).
+            const pending = !!back && !sendBack ? { pendingSendBack: back!.nextRow!.sendBack } : {}
+            updatedEntry = { ...updatedEntry, ...pending, values: vals, history: [...updatedEntry.history, ...logs], ...(sendBack ? { validationState: 'Sent back' as const, currentStepIndex: 0 } : {}) }
+          }
+
+          // Items that became ready after their next round opened join it; each round's target follows its items (nextRow.carry.join / hostTarget).
+          {
+            const joined = joinRows(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+            if (joined !== updatedEntry.values) {
+              const vals = evaluateCalculatedFields(activity, joined, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
+              updatedEntry = { ...updatedEntry, values: vals }
+            }
+          }
+
+          // "Send back to the vendor when …" (e.g. NG points that need the vendor's timeline and plan): a submitted form
+          // returns to the vendor with the configured comment.
+          if ((updatedEntry.validationState === 'Submitted' || updatedEntry.validationState === 'Approved') && sendBackDue(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })) {
+            const comment = activity.sendBackWhen!.comment
+            notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: ['Vendor'], partNo, rowId: templateRowId, activityId, title: `${activity.name}: sent back`, detail: comment }]
+            updatedEntry = { ...updatedEntry, validationState: 'Sent back', currentStepIndex: 0, history: [...updatedEntry.history, { timestamp: now, persona: actor as any, action: 'Sent back', comment } as any] }
+          }
+
           const updatedEntries = state.entries.map((e) =>
             e.id === entryId ? updatedEntry : e
           )
@@ -1202,7 +1661,7 @@ export const useQAStore = create<QAStoreState>()(
             updatedEntries.push(updatedEntry)
           }
 
-          return { entries: updatedEntries }
+          return { entries: updatedEntries, notifications, auditLog }
         }),
 
       setNotApplicable: (templateRowId, partNos, notApplicable, persona, reason) =>
@@ -1259,6 +1718,59 @@ export const useQAStore = create<QAStoreState>()(
           return { entries }
         }),
 
+      submitVendorPlan: ({ items, by, actorName }) => {
+        if (!['Vendor', 'PIC', 'SIC', 'Admin'].includes(by)) return 0
+        let saved = 0
+        set((state) => {
+          const now = new Date().toISOString()
+          const actor = actorName || by
+          const entries = [...state.entries]
+          for (const it of items) {
+            if (!it.date || !it.start || it.start > it.date) continue
+            const row = state.templateRows.find((r) => r.id === it.templateRowId)
+            const part = state.parts.find((p) => p.partNo === it.partNo)
+            if (!row || !part || part.supersededBy) continue
+            const id = makeEntryId(it.templateRowId, it.partNo)
+            const k = entries.findIndex((e) => e.id === id)
+            const prior = k >= 0 ? entries[k].vendorPlan : undefined
+            if (prior?.current.date === it.date && prior.current.start === it.start && (prior.current.remark ?? '') === (it.remark?.trim() ?? '')) continue
+            const version = { start: it.start, date: it.date, by: actor, byRole: by, at: now, remark: it.remark?.trim() || undefined }
+            // A vendor date outside the planned window goes to the PIC for approval; inside the window it stands
+            // (approved automatically), as does a date the PIC (or SIC / Admin) sets.
+            const needsPic = by === 'Vendor' && !!it.outside
+            const plan = {
+              current: version, history: prior ? [...prior.history, prior.current] : [],
+              status: (needsPic ? 'Submitted' : 'Approved') as 'Submitted' | 'Approved',
+              decision: needsPic ? undefined : { by: by === 'Vendor' ? 'Within the planned window' : actor, at: now },
+            }
+            const log = { timestamp: now, persona: by, actorName: actor, action: prior ? `Updated planned dates to ${it.start} → ${it.date}` : `Planned dates ${it.start} → ${it.date}`, comment: it.remark?.trim() || undefined }
+            if (k >= 0) entries[k] = { ...entries[k], vendorPlan: plan, history: [...entries[k].history, log], updatedAt: now, updatedBy: by }
+            else entries.push({ id, templateRowId: row.id, activityId: row.activityId, partNo: it.partNo, values: {}, validationState: 'Draft', currentStepIndex: 0, vendorPlan: plan, history: [log], updatedAt: now, updatedBy: by })
+            saved++
+          }
+          return saved ? { entries } : {}
+        })
+        return saved
+      },
+      decideVendorPlans: ({ items, decision, comment, by, actorName }) => {
+        if (!['PIC', 'SIC', 'Admin'].includes(by)) return 0
+        if (decision === 'Send back' && !comment?.trim()) return 0
+        let n = 0
+        set((state) => {
+          const now = new Date().toISOString()
+          const actor = actorName || by
+          const ids = new Set(items.map((i) => makeEntryId(i.templateRowId, i.partNo)))
+          const entries = state.entries.map((e) => {
+            const p = e.vendorPlan
+            if (!ids.has(e.id) || !p || (p.status ?? 'Submitted') !== 'Submitted') return e
+            n++
+            const log = { timestamp: now, persona: by, actorName: actor, action: `${decision === 'Approve' ? 'Approved' : 'Sent back'} planned date${p.current.start ? 's' : ''} ${p.current.start ? `${p.current.start} → ` : ''}${p.current.date}`, comment: comment?.trim() || undefined }
+            return { ...e, vendorPlan: { ...p, status: decision === 'Approve' ? 'Approved' as const : 'Sent back' as const, decision: { by: actor, at: now, comment: comment?.trim() || undefined } }, history: [...e.history, log], updatedAt: now, updatedBy: by }
+          })
+          return n ? { entries } : {}
+        })
+        return n
+      },
       setVendorTimeline: (templateRowId, partNo, start, end, persona, actorName, comment) =>
         set((state) => {
           if (!start || !end || start > end) return {}
@@ -1553,7 +2065,34 @@ export const useQAStore = create<QAStoreState>()(
             currentPersona === 'PIC' && part
               ? getPicOn(part, state.picAssignments, DEMO_TODAY).name || undefined
               : undefined
+          // Submit / Approve wait until every open review loop of the entry is accepted.
+          if (action === 'Submit' || action === 'Approve') {
+            const row = state.templateRows.find((r) => r.id === entry.templateRowId)
+            const model = part ? state.models.find((m) => m.name === part.model) : undefined
+            if (row && openLoopMessage(activity, entry.values, ruleContext(activity, row, part, entry, model), action === 'Submit' ? currentPersona : undefined, action === 'Submit')) return {}
+            // "Approve only when …" (e.g. the case is not open): refused everywhere, not only hidden in the form.
+            if (action === 'Approve' && row && !approveAllowed(activity, entry.values, ruleContext(activity, row, part, entry, model))) return {}
+          }
           let transitioned = transitionEntry(activity, entry, action, comment, currentPersona, actorName)
+          // A reviewer's send-back for correction: the filler's latest submitted row can be changed again.
+          if (action === 'Send back' && currentPersona && currentPersona !== 'System' && transitioned.validationState === 'Sent back') {
+            const reopened = reopenSubmittedCells(activity, transitioned.values ?? {})
+            if (reopened !== transitioned.values) transitioned = { ...transitioned, values: reopened }
+          }
+          transitioned = { ...transitioned, history: foldSave(transitioned.history) }
+          if (action === 'Submit' || transitioned.validationState === 'Submitted') {
+            transitioned = { ...transitioned, values: startReview(activity, transitioned.values) }
+          }
+          // The Submit started a row its filler must fill (e.g. the Re-PPVT after an NG PPVT): straight back to them.
+          let notifications = state.notifications
+          if (action === 'Submit' && transitioned.validationState === 'Submitted' && transitioned.pendingSendBack) {
+            const at = new Date().toISOString()
+            const comment = transitioned.pendingSendBack
+            notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at, roles: ['Vendor'], partNo: entry.partNo, rowId: entry.templateRowId, activityId: entry.activityId, title: `${activity.name}: sent back`, detail: comment }]
+            transitioned = { ...transitioned, pendingSendBack: undefined, validationState: 'Sent back', currentStepIndex: 0, history: [...transitioned.history, { timestamp: at, persona: 'System' as any, action: 'Sent back', comment }] }
+          } else if (transitioned.pendingSendBack && transitioned.validationState !== 'Draft' && transitioned.validationState !== 'Sent back') {
+            transitioned = { ...transitioned, pendingSendBack: undefined }
+          }
 
           // Approving a resubmission clears the latest open NG round.
           if (action === 'Approve' && transitioned.validationState === 'Approved' && transitioned.ngRounds?.some((r) => !r.resolvedAt)) {
@@ -1567,7 +2106,8 @@ export const useQAStore = create<QAStoreState>()(
           }
 
           return {
-            entries: state.entries.map((e) => (e.id === entryId ? transitioned : e))
+            entries: state.entries.map((e) => (e.id === entryId ? transitioned : e)),
+            notifications
           }
         }),
 
@@ -1679,79 +2219,32 @@ export const useQAStore = create<QAStoreState>()(
             dashboards: state.dashboards.map((d) => (d.activityId === activityId ? fresh : d))
           }
         }),
-      // TEMPORARY authoring aid (remove with the header button): rebuild sample parts from the live activity fields.
-      loadSampleParts: () =>
-        set((state) => {
-          void clearBlobs()
-          const d = buildDemoData(state.activities, state.templateRows, state.models)
-          // Two sample PENDING history-transfer requests (Minda V1001 parts) so the SIC has something to approve.
-          const now = '2026-10-14T10:00:00Z'
-          const sampleHtx: HistoryTransferRequest[] = d.parts.some((p) => p.partNo === '31100-M74LD0')
-            ? [
-                {
-                  id: 'htx-sample-1', fromPartNo: '31100-M74LD0', toPartNos: ['31100-M74LD1'], templateRowIds: [],
-                  keepSourceActive: true, reason: 'ECN-2041 — carry headlamp LH history to RH', requestedBy: 'PIC',
-                  requestedByName: 'Rahul Verma', requestedAt: now, status: 'Pending'
-                },
-                {
-                  id: 'htx-sample-2', fromPartNo: '31100-M74LD0', toPartNos: ['35520-M68P00'], templateRowIds: [],
-                  keepSourceActive: false, reason: 'Second sourcing — move history and retire the old number', requestedBy: 'PIC',
-                  requestedByName: 'Suresh Nair', requestedAt: now, status: 'Pending'
-                }
-              ]
-            : []
-          return {
-            parts: d.parts,
-            entries: d.entries,
-            partReleases: d.partReleases,
-            partAcks: d.partAcks,
-            partEvents: [],
-            picAssignments: [],
-            delayReasons: d.delayReasons,
-            models: d.models,
-            // Keep every In Execution project's models in the (rebuilt) model master.
-            projects: pruneProjects(state.projects, d.models),
-            documents: [],
-            historyTransferRequests: sampleHtx
-          }
-        }),
-      unloadParts: () => {
-        void clearBlobs()
-        set({ parts: [], entries: [], partReleases: [], partAcks: [], partEvents: [], picAssignments: [], delayReasons: [], documents: [], historyTransferRequests: [] })
-      },
       // Reset Demo Data
-      resetDemoData: () =>
+      resetDemoData: () => {
+        void clearBlobs()
         set({
           activities: SEED_ACTIVITIES,
-          entries: SEED_ENTRIES,
-          dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => generateDashboardConfig(act))],
-          models: SEED_MODELS,
+          dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => withDashboardExtras(generateDashboardConfig(act)))],
           sections: SEED_SECTIONS,
           milestones: SEED_MILESTONES,
           templateRows: SEED_TEMPLATE_ROWS,
-          picAssignments: SEED_PIC_ASSIGNMENTS,
-          parts: MOCK_PART_LIST.map((p) => ({ ...p, origin: 'SAP' as const, technicalCategory: deriveTechnicalCategory(p) })),
-          documents: [],
-          auditLog: [],
-          historyTransferRequests: [],
-          partEvents: SEED_PART_EVENTS,
-          partReleases: SEED_PART_RELEASES,
-          partAcks: SEED_PART_ACKS,
-          delayReasons: SEED_DELAY_REASONS,
+          masterLists: SEED_MASTER_LISTS,
           crossDashboards: [],
           activityDependencies: [],
           archetypes: SEED_ARCHETYPES,
-          projects: SEED_PROJECTS,
           vendorInfo: SEED_VENDOR_INFO,
           vendorVisits: SEED_VENDOR_VISITS,
           drafts: [],
-          savedViews: []
+          savedViews: [],
+          ...SAMPLE
         })
+      }
     }),
     {
       name: 'qa-tracker-store',
-      // v2: planned dates removed from activities; entries keyed by template row. v3: PIC assignments. v4: part applicability. v6: default "Completion rate by Model / Department" charts. v7: part master lifted into store (manual/dummy parts + ECN transfer). v8: PIC release-to-vendor gate. v9: vendor-set planned timelines. v10: actions/recommendations on entries. v11: cross-activity dashboards. v12: table field type + SOR activity. v13: removed Temporary/Permanent from PIC assignments. v14: manpower planning (vendor info + visits). v15: seed activities replaced with ~45 PPT blueprints + deviations on entries. v20: delay reasons (vendor gives, PIC accepts or sends back). v19: vendor acknowledge/return of released parts, ddvm/dvm personas removed. v44: governance archetypes (WBS templates feed the Activity Builder). v45: projects (Project Initiation) gate the work screens; models no longer carry archetypeId. v49: company naming replaced with OEM. v46: one model per project (seed: one project per model). Stale data is dropped.
-      version: 49,
+      // Stale data is dropped, not migrated: a persisted state of an older version (the old target store was at v48) is
+      // discarded and the seeds are used. The v47 → v132 chain in ./migrate (migrateStore) is kept for the rules tests only.
+      version: STORE_VERSION,
       migrate: () => ({})
     }
   )

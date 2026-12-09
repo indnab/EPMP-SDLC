@@ -1,3 +1,5 @@
+import { useBundleTag, useMainPartCls } from '../bundleHooks'
+import { TrialName, trialLabelOf } from '../trialLabel'
 import { Icon as FbIcon } from '../../components/Icon'
 import { PendingRoleChip } from '../pendency'
 import { BackButton } from '../../components/BackButton'
@@ -13,12 +15,14 @@ import type { RygStatus } from '../../components/RygDot'
 import type { StatusValue } from '../../components/StatusPill'
 import type { PartRecord } from '../../domain'
 import { makeEntryId } from '../../domain'
+import { mainPartOf } from '../../domain/bundling'
 import { BulkFillDialog } from '../bulk/BulkFillDialog'
 import { PartDetailDrawer } from './PartDetailDrawer'
-import { listColumnFields, listCellTexts } from '../listColumns'
+import { listColumnFields, listCellTexts, listCellTitles } from '../listColumns'
 import { useIsMobile } from '../../hooks/useIsMobile'
 import { DEMO_TODAY, fmtDate, fmtOffsetRange, partInScope, rowInScope, toRygStatus, canMarkNotApplicable, canReverseNotApplicable, canPersonaEdit } from '../scope'
 import { isUpcoming, useUpcomingOnly, UpcomingToggle } from '../upcoming'
+import { SearchSelect } from '../../components/SearchSelect'
 
 type TypeFilter = 'All' | 'NewPart' | 'ECN'
 type StatusFilter = 'All' | 'Draft' | 'Submitted' | 'Sent back' | 'Approved' | 'NotStarted'
@@ -151,7 +155,10 @@ export function WorkspacePage() {
     const map = new Map<string, ReturnType<typeof resolveTrackedDates>>()
     if (!row) return map
     for (const p of applicableParts) {
-      const entry = entries.find((e) => e.templateRowId === row.id && e.partNo === p.partNo)
+      // A bundled part following its main part tracks the main part's entry.
+      const own = entries.find((e) => e.templateRowId === row.id && e.partNo === p.partNo)
+      const main = mainPartOf(p)
+      const entry = main && !own?.bundleOwn ? entries.find((e) => e.templateRowId === row.id && e.partNo === main) : own
       map.set(p.partNo, resolveTrackedDates(row, modelRecords.find((m) => m.name === p.model), entry, activity, p))
     }
     return map
@@ -178,10 +185,20 @@ export function WorkspacePage() {
     for (const e of entries) {
       if (e.templateRowId === id) map.set(e.partNo, e)
     }
+    // Bundled parts that follow their main part show its entry (status, values).
+    for (const p of applicableParts) {
+      const main = mainPartOf(p)
+      if (!main || map.get(p.partNo)?.bundleOwn) continue
+      const m = map.get(main)
+      if (m) map.set(p.partNo, m)
+      else map.delete(p.partNo)
+    }
     return map
-  }, [entries, id])
+  }, [entries, id, applicableParts])
 
   // Filtered parts
+  const mainCls = useMainPartCls()
+  const bundleTag = useBundleTag()
   const filteredParts = useMemo(() => {
     return applicableParts.filter((p) => {
       if (modelFilter !== 'All' && p.model !== modelFilter) return false
@@ -354,7 +371,7 @@ export function WorkspacePage() {
           <div className="flex-1 min-w-0 max-md:basis-full">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-1">
               <span className="text-xs font-medium bg-secondary text-primary px-2 py-0.5 rounded">
-                {row.milestoneId}
+                <TrialName id={row.milestoneId} />
               </span>
               <span className="text-xs font-medium bg-surface text-[var(--color-ink-muted)] px-2 py-0.5 rounded">
                 {row.section}
@@ -363,7 +380,7 @@ export function WorkspacePage() {
             </div>
             <h1 className="m-0 text-[21px] font-semibold leading-8 tracking-[-0.3px] text-[var(--color-text)] max-sm:text-[18px] max-sm:leading-7">
               {activity.name}
-              {row.subType && <span className="ml-2 align-middle rounded bg-secondary px-2 py-0.5 text-xs font-semibold text-primary">{row.milestoneId} · {row.subType}</span>}
+              {row.subType && <span className="ml-2 align-middle rounded bg-secondary px-2 py-0.5 text-xs font-semibold text-primary"><TrialName id={row.milestoneId} /> · {row.subType}</span>}
             </h1>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-2 text-sm text-[var(--color-muted)]">
               <span>Owner: <strong className="text-[var(--color-text)]">{activity.ownerPersona}</strong></span>
@@ -413,24 +430,10 @@ export function WorkspacePage() {
 
       {/* Filters row (mobile: an even two-column grid; count and Clear span the full width) */}
       <div className="flex flex-wrap gap-2 mb-3 items-center max-sm:grid max-sm:grid-cols-2 max-sm:[&>select]:w-full max-sm:[&>button]:col-span-2 max-sm:[&>button]:text-left max-sm:[&>span]:col-span-2 max-sm:[&>span]:text-right">
-        <select
-          value={modelFilter}
-          onChange={(e) => setModelFilter(e.target.value)}
-          aria-label="Filter by model"
-          className="border border-[var(--color-border)] rounded px-3 py-1.5 text-sm bg-white text-[var(--color-text)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
-        >
-          <option value="All">All Models</option>
-          {models.map((m) => <option key={m} value={m}>{m}</option>)}
-        </select>
-        <select
-          value={vendorFilter}
-          onChange={(e) => setVendorFilter(e.target.value)}
-          aria-label="Filter by vendor"
-          className="border border-[var(--color-border)] rounded px-3 py-1.5 text-sm bg-white text-[var(--color-text)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)]"
-        >
-          <option value="All">All Vendors</option>
-          {vendors.map((v) => <option key={v} value={v}>{v}</option>)}
-        </select>
+        <SearchSelect value={modelFilter} onChange={setModelFilter} ariaLabel="Filter by model" allLabel="All Models"
+          options={models.map((m) => ({ value: m }))} className="border border-[var(--color-border)] rounded px-3 py-1.5 text-sm bg-white text-[var(--color-text)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)]" />
+        <SearchSelect value={vendorFilter} onChange={setVendorFilter} ariaLabel="Filter by vendor" allLabel="All Vendors"
+          options={vendors.map((v) => ({ value: v }))} className="border border-[var(--color-border)] rounded px-3 py-1.5 text-sm bg-white text-[var(--color-text)] focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)]" />
         <select
           value={typeFilter}
           onChange={(e) => setTypeFilter(e.target.value as TypeFilter)}
@@ -597,10 +600,9 @@ export function WorkspacePage() {
                     { activity, entry: entryMap.get(part.partNo), part, status: entryMap.get(part.partNo)?.validationState ?? 'NotStarted', notApplicable: isNa },
                     { picAssignments, releases: partReleases, acks: partAcks, today }
                   ) : null
-                  const extraTexts = listCellTexts(
-                    activity, extraFields, entryMap.get(part.partNo), part,
-                    getMilestoneMrd(modelRecords.find((m) => m.name === part.model), row.milestoneId)
-                  )
+                  const partModel = modelRecords.find((m) => m.name === part.model)
+                  const extraTexts = listCellTexts(activity, extraFields, entryMap.get(part.partNo), part, getMilestoneMrd(partModel, row.milestoneId), row, partModel)
+                  const extraTitles = listCellTitles(activity, extraFields, entryMap.get(part.partNo), part, getMilestoneMrd(partModel, row.milestoneId), row, partModel)
                   return (
                     <tr
                       key={part.partNo}
@@ -616,8 +618,8 @@ export function WorkspacePage() {
                           aria-label={`Select ${part.partNo}`}
                         />
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-[var(--color-text)]">{part.partNo}</td>
-                      <td className="px-3 py-2.5 text-[var(--color-text)] max-w-[180px] truncate">{part.partName}</td>
+                      <td className={`px-3 py-2.5 font-mono text-xs text-[var(--color-text)] ${mainCls(part.partNo)}`}>{part.partNo}</td>
+                      <td className="px-3 py-2.5 text-[var(--color-text)] max-w-[180px] truncate">{part.partName}{bundleTag(part.partNo)}</td>
                       <td className="px-3 py-2.5">
                         {isNa ? (
                           <span
@@ -672,7 +674,7 @@ export function WorkspacePage() {
                         </span>
                       </td>
                       {extraTexts.map((text, k) => (
-                        <td key={extraFields[k].key} className="px-3 py-2.5 text-[var(--color-muted)] max-w-[160px] truncate" title={text}>{text}</td>
+                        <td key={extraFields[k].key} className="px-3 py-2.5 text-[var(--color-muted)] max-w-[160px] truncate" title={extraTitles[k] || text}>{text}</td>
                       ))}
                       <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
                         <Button variant="primary" size="sm" onClick={() => setOpenPartNo(part.partNo)}>Open form</Button>
@@ -698,7 +700,7 @@ export function WorkspacePage() {
       {bulkFillOpen && (
         <BulkFillDialog
           title={`Fill ${bulkTargets.length} part${bulkTargets.length === 1 ? '' : 's'} · ${activity.name}`}
-          note={row.milestoneId}
+          note={trialLabelOf(row.milestoneId)}
           fields={bulkEditableFields}
           targetCount={bulkTargets.length}
           targets={bulkTargets.map((pno) => ({ id: pno, label: `${pno} · ${parts.find((p) => p.partNo === pno)?.partName ?? ''}`, values: entryMap.get(pno)?.values ?? {} }))}

@@ -1,78 +1,23 @@
-import { Icon as FbIcon } from '../components/Icon'
-import { Toaster } from '../components/Toast'
-import { useState } from 'react'
+import { Toaster, toast } from '../components/Toast'
+import { loadSharedConfig } from './governance/configFile'
+import { Suspense, useEffect, useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
 import { PersonaSwitcher } from '../components/PersonaSwitcher'
-import { Modal } from '../components/Modal'
 import { useTableAxisLock } from '../hooks/useIsMobile'
-import { Button } from '../components/Button'
 import { usePersonaStore } from '../store/personaStore'
 import type { PersonaId } from '../store/personaStore'
 import { DemoTour } from './home/DemoTour'
 import { HeaderSearch } from './header/HeaderSearch'
 import { NotificationBell } from './header/NotificationBell'
 import { UpdateBanner, BUILD_ID } from './UpdateBanner'
-import { useQAStore } from '../store/qaStore'
-
-/**
- * TEMPORARY authoring button: rebuilds sample parts (and their activity data) from the CURRENT activity
- * fields, so field changes can be reviewed on real-looking parts. Delete this component and its use below
- * (plus `loadSampleParts`/`unloadParts` in the store and src/mock/demoParts.ts) when it is no longer needed.
- */
-function SampleDataButton() {
-  const loadSampleParts = useQAStore((st) => st.loadSampleParts)
-  const unloadParts = useQAStore((st) => st.unloadParts)
-  // An in-app confirmation instead of window.confirm(): browsers and embedded viewers that block native
-  // dialogs return false from confirm() without showing anything, which made both buttons appear to do nothing.
-  const [ask, setAsk] = useState<null | 'load' | 'unload'>(null)
-  const cls =
-    'sample-btn flex-none whitespace-nowrap rounded-lg border-2 border-dashed border-[#b45309] bg-[#fde68a] px-3 py-2 text-xs font-bold text-[#78350f] shadow-sm hover:bg-[#fcd34d] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#b45309]'
-  const copy = {
-    load: { title: 'Load sample parts?', body: 'This replaces ALL current parts and activity data with sample parts built from the current activity fields.', ok: 'Load sample parts' },
-    unload: { title: 'Unload parts?', body: 'This removes ALL parts and their activity data. The activity list stays.', ok: 'Unload parts' }
-  }
-  return (
-    <div className="flex flex-none items-center gap-2">
-      <button type="button" onClick={() => setAsk('load')} className={cls} title="Temporary: rebuild sample parts from the current activity fields">
-        <FbIcon name="exclamation-circle" size={14} className="mr-1" />Load sample parts (temp)
-      </button>
-      <button type="button" onClick={() => setAsk('unload')} className={cls} title="Temporary: remove all parts and their activity data">
-        <FbIcon name="exclamation-circle" size={14} className="mr-1" />Unload parts (temp)
-      </button>
-      <Modal
-        open={ask !== null}
-        onClose={() => setAsk(null)}
-        title={ask ? copy[ask].title : ''}
-        size="sm"
-        footer={
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" size="sm" onClick={() => setAsk(null)}>Cancel</Button>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                if (ask === 'load') loadSampleParts()
-                if (ask === 'unload') unloadParts()
-                setAsk(null)
-              }}
-            >
-              {ask ? copy[ask].ok : ''}
-            </Button>
-          </div>
-        }
-      >
-        <p className="text-sm text-[var(--color-text)]">{ask ? copy[ask].body : ''}</p>
-      </Modal>
-    </div>
-  )
-}
+import { AiAssistant } from './assistant/AiAssistant'
 
 export interface AppOutletContext {
   startTour: () => void
 }
 
 const ico = (d: React.ReactNode) => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#d6daf5" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#d6daf5" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
     {d}
   </svg>
 )
@@ -91,23 +36,21 @@ interface NavItem {
 const NAV_ITEMS: NavItem[] = [
   { to: '/',           label: 'Home',       group: 'Workspace', tour: 'nav-home',
     icon: ico(<><path d="M3 11l9-8 9 8" /><path d="M5 10v10h14V10" /></>) },
-  { to: '/mywork',     label: 'My Work',    group: 'Workspace', tour: 'nav-mywork',
+  { to: '/mywork',     label: 'Workspace',  group: 'Workspace', tour: 'nav-mywork',
     roles: ['Vendor', 'PIC', 'SIC', 'DPM'],
     icon: ico(<><path d="M9 11l3 3 8-8" /><path d="M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9" /></>) },
   { to: '/data-entry', label: 'Parts Data Entry', group: 'Workspace', tour: 'nav-data-entry',
     icon: ico(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M8 4v16" /><path d="M12 13l2 2 3-3" /></>) },
+  { to: '/vendor-planning', label: 'Vendor Planning', group: 'Workspace', tour: 'nav-vendor-planning',
+    roles: ['Vendor', 'PIC', 'SIC', 'Admin'],
+    icon: ico(<><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4" /><path d="M8 15h3M13 15h3M8 18h3" /></>) },
   { to: '/models',     label: 'Models & MRDs', group: 'Modules', tour: 'nav-models',
     roles: ['ModelCoordinator', 'Admin'],
     icon: ico(<><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 8h10M7 12h6M7 16h4" /></>) },
   { to: '/template',   label: 'Section Template', group: 'Modules', tour: 'nav-template',
     roles: ['SectionAdmin', 'Admin'],
     icon: ico(<><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><path d="M14 17h7M17 14v7" /></>) },
-  { to: '/pics',       label: 'PIC Assignments', group: 'Modules', tour: 'nav-pics',
-    roles: ['SIC', 'DPM', 'SectionAdmin', 'PIC', 'Admin'],
-    icon: ico(<><circle cx="9" cy="8" r="3.2" /><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6" /><path d="M17 8h4M19 6v4" /></>) },
-  { to: '/applicability', label: 'Applicability', group: 'Modules', tour: 'nav-applicability',
-    roles: ['PIC', 'SIC', 'Admin'],
-    icon: ico(<><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 9h18M9 3v18" /><path d="M12 13l3 3M15 13l-3 3" /></>) },
+  // PIC Assignments and Applicability are not in the menu (their pages stay reachable by address).
   { to: '/parts',      label: 'Part Intake', group: 'Modules', tour: 'nav-parts',
     roles: ['PIC', 'SIC', 'DPM', 'SectionAdmin', 'ModelCoordinator', 'Admin'],
     icon: ico(<><path d="M3 7l9-4 9 4-9 4-9-4z" /><path d="M3 7v10l9 4 9-4V7" /><path d="M12 11v10" /></>) },
@@ -120,6 +63,9 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/exceptions', label: 'Exception Management', group: 'Modules', tour: 'nav-exceptions',
     roles: ['Vendor', 'PIC', 'SIC', 'DPM', 'Admin'],
     icon: ico(<><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4M12 17h.01" /></>) },
+  { to: '/usage', label: 'Usage Report', group: 'Modules', tour: 'nav-usage',
+    roles: ['SIC', 'DPM', 'Admin'],
+    icon: ico(<><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></>) },
   { to: '/audit', label: 'Audit Log', group: 'Modules', tour: 'nav-audit',
     roles: ['PIC', 'SIC', 'DPM', 'Admin'],
     icon: ico(<><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 8h6M9 12h6M9 16h4" /></>) },
@@ -128,22 +74,7 @@ const NAV_ITEMS: NavItem[] = [
     icon: ico(<><path d="M12 2a7 7 0 0 0-4 12.7V17h8v-2.3A7 7 0 0 0 12 2Z" /><path d="M9 21h6M10 17v4M14 17v4" /></>) },
   { to: '/dashboards', label: 'Dashboards', group: 'Modules',   tour: 'nav-dashboards',
     icon: ico(<path d="M4 21V9M12 21V3M20 21v-6" />) },
-  { to: '/initiation', label: 'Project Initiation', group: 'Project', tour: 'nav-initiation',
-    roles: ['BusinessPartner', 'BPHead', 'GovernanceHead', 'CoEHead', 'BusinessUser', 'Admin'],
-    icon: ico(<><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 8h6M9 12h6M9 16h3" /></>) },
-  { to: '/planning', label: 'Project Planning', group: 'Project', tour: 'nav-planning',
-    roles: ['BusinessPartner', 'BPHead', 'CoEHead', 'ProjectManager', 'TeamMember', 'Admin'],
-    icon: ico(<><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M3 10h18M8 3v4M16 3v4M8 14h3M13 14h3" /></>) },
-  { to: '/execution', label: 'Project Execution', group: 'Project', tour: 'nav-execution',
-    roles: ['ProjectManager', 'TeamMember', 'ReleaseManager', 'ResourceManager', 'CoEHead', 'Admin'],
-    icon: ico(<><path d="M5 4v16M5 6h11l-2 3 2 3H5" /></>) },
-  { to: '/quality', label: 'Quality Management', group: 'Project', tour: 'nav-quality',
-    roles: ['ProjectManager', 'ReleaseManager', 'TeamMember', 'CoEHead', 'Admin'],
-    icon: ico(<><path d="M9 11l3 3 8-8" /><path d="M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9" /></>) },
-  { to: '/closure', label: 'Project Closure', group: 'Project', tour: 'nav-closure',
-    roles: ['ProjectManager', 'CoEHead', 'GovernanceHead', 'Admin'],
-    icon: ico(<><rect x="4" y="10" width="16" height="10" rx="2" /><path d="M8 10V7a4 4 0 018 0v3" /></>) },
-  { to: '/projects', label: 'Projects', group: 'Project', tour: 'nav-projects',
+  { to: '/projects', label: 'Project Initiation', group: 'Project', tour: 'nav-projects',
     roles: ['ModelCoordinator', 'Admin', 'DPM', 'SIC'],
     icon: ico(<><rect x="5" y="3" width="14" height="18" rx="2" /><path d="M9 3v2h6V3M12 10v6M9 13h6" /></>) },
   { to: '/wbs', label: 'WBS / Project', group: 'Project', tour: 'nav-wbs',
@@ -155,6 +86,10 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/governance', label: 'Governance', group: 'Admin', tour: 'nav-governance',
     roles: ['Admin'],
     icon: ico(<><rect x="3" y="3" width="18" height="6" rx="1.5" /><path d="M7 9v4h10V9M12 13v4" /><rect x="8" y="17" width="8" height="4" rx="1" /></>) },
+  // Direct link to Governance → Activity Builder (/builder redirects there).
+  { to: '/builder', label: 'Activity Builder', group: 'Admin', tour: 'nav-builder',
+    roles: ['Admin'],
+    icon: ico(<><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /><path d="M17 15l2 2-2 2" /></>) },
   { to: '/settings',   label: 'Settings',   group: 'Admin',     tour: 'nav-settings',
     roles: ['Admin'],
     icon: ico(<><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-2 2 2 2 0 01-2-2v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 01-2-2 2 2 0 012-2h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 012-2 2 2 0 012 2v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 012 2 2 2 0 01-2 2h-.09a1.65 1.65 0 00-1.51 1z" /></>) },
@@ -162,6 +97,10 @@ const NAV_ITEMS: NavItem[] = [
 
 export function AppLayout() {
   useTableAxisLock()
+  // A newer shared activity configuration in the repo (public/config/activity-config.json) is applied once.
+  useEffect(() => {
+    loadSharedConfig().then((s) => { if (s) toast(`Shared activity configuration applied: ${s}.`) })
+  }, [])
   const [navCollapsed, setNavCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
   // The tour lives here (not in HomePage) so it survives the route changes it triggers.
@@ -173,9 +112,8 @@ export function AppLayout() {
   )
 
   let lastGroup: string | null = null
-
   return (
-    <div className="epmp-shell flex h-screen overflow-hidden" style={{ ['--nav-w' as string]: navCollapsed ? '64px' : '200px' }}>
+    <div className="epmp-shell flex h-screen overflow-hidden">
       {/* Mobile scrim */}
       {mobileOpen && (
         <div className="fixed inset-0 z-40 bg-[rgba(2,6,23,.3)] lg:hidden" onClick={() => setMobileOpen(false)} aria-hidden="true" />
@@ -184,25 +122,10 @@ export function AppLayout() {
       {/* ── Sidebar ─────────────────────────────────────────────── */}
       <aside
         className={`z-50 flex flex-none flex-col bg-[var(--color-nav-bg)] text-white shadow-[3px_0_4px_#e6ced2] transition-all duration-200
-          fixed inset-y-0 left-0 w-[200px] ${mobileOpen ? 'translate-x-0' : '-translate-x-full'}
-          lg:static lg:translate-x-0 ${navCollapsed ? 'lg:w-[64px]' : 'lg:w-[200px]'}`}
+          fixed inset-y-0 left-0 w-[216px] ${mobileOpen ? 'translate-x-0' : '-translate-x-full'}
+          lg:static lg:translate-x-0 ${navCollapsed ? 'lg:w-[60px]' : 'lg:w-[208px] xl:w-[216px]'}`}
       >
-        <NavLink
-          to="/"
-          aria-label="EPMP home"
-          className="flex h-[84px] flex-none flex-col items-center justify-center border-b border-white/[.12] px-3"
-        >
-          {navCollapsed ? (
-            <span className="text-lg font-bold tracking-wide">EP</span>
-          ) : (
-            <>
-              <span className="text-[22px] font-bold leading-none tracking-[.14em]">EPMP</span>
-              <span className="mt-1.5 text-center text-[8.5px] uppercase leading-[12px] tracking-[.1em] text-[var(--color-nav-sub)]">Enterprise Project<br />Management Platform</span>
-            </>
-          )}
-        </NavLink>
-
-        <nav className="min-h-0 flex-1 overflow-y-auto py-2" aria-label="Main navigation">
+        <nav className="min-h-0 flex-1 overflow-y-auto py-2.5" aria-label="Main navigation">
           {visibleItems.map((item) => {
             const showGroup = item.group !== lastGroup
             lastGroup = item.group
@@ -217,31 +140,32 @@ export function AppLayout() {
                   onClick={() => setMobileOpen(false)}
                   className={({ isActive }) => `sb-item ${isActive ? 'active' : ''} ${navCollapsed ? 'justify-center !px-0' : ''}`}
                 >
-                  {({ isActive }) => (
+                  {({ isActive: navActive }) => { const isActive = navActive; return (
                     <>
-                      <span className="flex h-[22px] w-[22px] flex-none items-center justify-center opacity-95">{item.icon}</span>
-                      {!navCollapsed && <span className="flex-1 whitespace-nowrap">{item.label}</span>}
+                      <span className="flex h-[18px] w-[18px] flex-none items-center justify-center opacity-95">{item.icon}</span>
+                      {!navCollapsed && <span className="min-w-0 flex-1 truncate" title={item.label}>{item.label}</span>}
                       {!navCollapsed && isActive && (
-                        <svg className="opacity-85" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <svg className="flex-none opacity-85" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                           <path d="M9 18l6-6-6-6" />
                         </svg>
                       )}
                     </>
-                  )}
+                  ) }}
                 </NavLink>
               </div>
             )
           })}
         </nav>
 
-        <div className="flex flex-none flex-col gap-3 border-t border-white/[.12] px-4 py-3">
+        <div className="flex flex-none flex-col gap-2 border-t border-white/[.12] px-4 py-3">
           <button
             type="button"
             onClick={() => setNavCollapsed((v) => !v)}
             aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-            className="hidden items-center gap-3 text-[10.5px] text-[#dadcfb] hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 lg:flex"
+            className="hidden items-center gap-2.5 text-[10.5px] text-[#dadcfb] hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 lg:flex"
           >
-            <svg width="16" height="12" viewBox="0 0 42 32" fill="#f0f7fd" aria-hidden="true">
+            {/* Points left to collapse; mirrored (points right) when collapsed, to expand. */}
+            <svg width="16" height="12" viewBox="0 0 42 32" fill="#f0f7fd" aria-hidden="true" className={navCollapsed ? '-scale-x-100' : ''}>
               <path d="M9.52 18.92a1.5 1.5 0 01-1.06-.44L.55 10.76a1.5 1.5 0 010-2.1L8.17.46a1.5 1.5 0 112.17 2.08L4.6 9.4l6.26 6.26a1.5 1.5 0 01-1.34 2.26z" />
               <path d="M20.9 11.3H1.9a1.9 1.9 0 010-3.8h19a1.9 1.9 0 010 3.8z" />
               <rect x="11.4" y="18.9" width="30.5" height="3.8" rx="1.9" />
@@ -259,7 +183,7 @@ export function AppLayout() {
 
       {/* ── Main column ─────────────────────────────────────────── */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="mx-4 flex min-h-[56px] flex-none flex-wrap items-center gap-3 py-2 lg:mx-5">
+        <header className="mx-4 flex min-h-[60px] flex-none flex-wrap items-center gap-3 py-2 lg:mx-5">
           <button
             type="button"
             className="flex h-9 w-9 flex-none items-center justify-center lg:hidden"
@@ -276,22 +200,22 @@ export function AppLayout() {
               <span className="truncate">Prototype · mock data · no backend</span>
             </div>
           </div>
-          {/* Below lg the sample-data buttons take their own row so the bell and persona switcher stay on screen. */}
-          <div className="max-lg:order-last max-lg:w-full max-lg:[&>div]:flex-wrap lg:ml-auto">
-            <SampleDataButton />
-          </div>
-          <div className="ml-auto flex flex-none items-center gap-3 sm:gap-4 lg:ml-0" data-tour="persona-switcher">
+          <div className="ml-auto flex flex-none items-center gap-3 sm:gap-4" data-tour="persona-switcher">
             <NotificationBell />
             <PersonaSwitcher />
           </div>
         </header>
 
-        <main id="main-content" className="flex-1 overflow-x-hidden overflow-y-auto px-4 pb-7 pt-1 lg:px-5">
-          <Outlet context={{ startTour: () => setTourOpen(true) } satisfies AppOutletContext} />
+        <main id="main-content" className="flex-1 overflow-x-hidden overflow-y-auto px-4 pb-6 pt-1 lg:px-5">
+          {/* Pages load when first opened (App.tsx): a short loading line meanwhile, the menu stays. */}
+          <Suspense fallback={<div className="flex items-center gap-2 p-6 text-[12px] text-[var(--color-muted)]" role="status"><span className="h-4 w-4 animate-spin rounded-full border-2 border-[var(--color-border)] border-t-[var(--color-accent)]" />Loading…</div>}>
+            <Outlet context={{ startTour: () => setTourOpen(true) } satisfies AppOutletContext} />
+          </Suspense>
         </main>
         <Toaster />
+        <AiAssistant navCollapsed={navCollapsed} />
 
-        <footer className="app-footer flex flex-none flex-wrap items-center justify-between gap-2 px-4 pb-3 pt-1 text-[10px] text-[var(--color-muted)] lg:px-5">
+        <footer className="app-footer flex flex-none flex-wrap items-center justify-between gap-2 px-4 pb-4 pt-1 text-[10px] text-[var(--color-muted)] lg:px-5">
           <span>QA Activity Tracker · EPMP design language</span>
           <span>Prototype data · Light mode · build {BUILD_ID}</span>
         </footer>

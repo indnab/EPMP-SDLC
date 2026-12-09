@@ -14,10 +14,10 @@ import { isBuildable } from '../../domain'
 import { ArchetypesPage } from './ArchetypesPage'
 import { BuilderPage } from '../builder/BuilderPage'
 import { ActivityLibrary } from './ActivityLibrary'
-import { ClosureChecklistAdmin } from './ClosureChecklistAdmin'
+import { ConfigShare } from './ConfigShare'
 
-type GovTab = 'archetypes' | 'builder' | 'library' | 'closure'
-const TABS: GovTab[] = ['archetypes', 'builder', 'library', 'closure']
+type GovTab = 'archetypes' | 'builder' | 'library'
+const TABS: GovTab[] = ['archetypes', 'builder', 'library']
 
 export function GovernancePage() {
   const [params, setParams] = useSearchParams()
@@ -52,7 +52,7 @@ export function GovernancePage() {
 
   return (
     <div>
-      <PageHeader title="Governance" section="Admin" />
+      <PageHeader title="Governance" section="Admin" actions={<ConfigShare />} />
       <Tabs
         className="mb-4"
         activeId={tab}
@@ -61,13 +61,11 @@ export function GovernancePage() {
           { id: 'archetypes', label: 'Archetypes', badge: archetypes.length || undefined },
           { id: 'builder', label: 'Activity Builder', badge: toBuild || undefined },
           { id: 'library', label: 'Activity Library' },
-          { id: 'closure', label: 'Closure Checklist' },
         ]}
       />
       {tab === 'archetypes' && <ArchetypesPage embedded />}
       {tab === 'builder' && <BuilderPage embedded />}
       {tab === 'library' && <ActivityLibrary />}
-      {tab === 'closure' && <ClosureChecklistAdmin />}
     </div>
   )
 }

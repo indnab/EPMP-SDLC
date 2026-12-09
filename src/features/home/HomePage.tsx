@@ -1,3 +1,4 @@
+import { TrialName, trialLabelOf } from '../trialLabel'
 import { Icon as FbIcon } from '../../components/Icon'
 import { useMemo, useState } from 'react'
 import { Link, useOutletContext } from 'react-router-dom'
@@ -28,7 +29,7 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
   Vendor: {
     title: 'Vendor', job: 'Acknowledge released parts, enter your fields, and explain delays.',
     links: [
-      { to: '/mywork', label: 'My Work', desc: 'Parts to acknowledge and enter', icon: 'check' },
+      { to: '/mywork', label: 'Workspace', desc: 'Parts to acknowledge and enter', icon: 'check' },
       { to: '/exceptions', label: 'Exceptions', desc: 'Delay reasons and actions', icon: 'alert' },
       { to: '/activities', label: 'Activities', desc: 'Status of your parts', icon: 'list' },
       { to: '/dashboards', label: 'Dashboards', desc: 'Your activity charts', icon: 'chart' }
@@ -37,7 +38,7 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
   PIC: {
     title: 'Person-In-Charge', job: 'Release parts, enter PIC fields, validate vendor entries, and close exceptions.',
     links: [
-      { to: '/mywork', label: 'My Work', desc: 'Worklist and release status', icon: 'check' },
+      { to: '/mywork', label: 'Workspace', desc: 'Worklist and release status', icon: 'check' },
       { to: '/part-workspace', label: 'Part Workspace', desc: 'One part, all activities', icon: 'form' },
       { to: '/exceptions', label: 'Exceptions', desc: 'Deviations, actions, delays', icon: 'alert' },
       { to: '/parts', label: 'Part Intake', desc: 'Intake, release and audit', icon: 'box' }
@@ -46,8 +47,7 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
   SIC: {
     title: 'Section-In-Charge', job: 'Review submitted entries, assign PICs and approve deviations.',
     links: [
-      { to: '/mywork', label: 'My Work', desc: 'Entries to validate', icon: 'check' },
-      { to: '/pics', label: 'PIC Assignments', desc: 'Who owns which part', icon: 'person' },
+      { to: '/mywork', label: 'Workspace', desc: 'Entries to validate', icon: 'check' },
       { to: '/exceptions', label: 'Exceptions', desc: 'Deviations, actions, delays', icon: 'alert' },
       { to: '/dashboards', label: 'Dashboards', desc: 'Section view', icon: 'chart' }
     ]
@@ -55,7 +55,7 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
   DPM: {
     title: 'Dept. Planning Mgr', job: 'Track completion across vendors, approve deviations, and escalate overdue items.',
     links: [
-      { to: '/mywork', label: 'My Work', desc: 'Entries to validate', icon: 'check' },
+      { to: '/mywork', label: 'Workspace', desc: 'Entries to validate', icon: 'check' },
       { to: '/dashboards', label: 'Dashboards', desc: 'Completion across vendors', icon: 'chart' },
       { to: '/lessons', label: 'Lessons Learnt', desc: 'Scorecards and forecast', icon: 'bulb' },
       { to: '/exceptions', label: 'Exceptions', desc: 'Deviations, actions, delays', icon: 'alert' }
@@ -75,71 +75,7 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
     links: [
       { to: '/template', label: 'Section Template', desc: 'Activities and offsets', icon: 'grid' },
       { to: '/parts', label: 'Part Intake', desc: 'Intake and dummy parts', icon: 'box' },
-      { to: '/pics', label: 'PIC Assignments', desc: 'Who owns which part', icon: 'person' },
       { to: '/activities', label: 'Activities', desc: 'Catalogue', icon: 'list' }
-    ]
-  },
-  BusinessPartner: {
-    title: 'Business Partner', job: 'Turn approved demands into projects: details, program, VCF and submission.',
-    links: [
-      { to: '/initiation', label: 'Project Initiation', desc: 'Demands and your projects', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  BPHead: {
-    title: 'Business Partner Head', job: 'Review submitted projects and programs; approve, send back or reject.',
-    links: [
-      { to: '/initiation', label: 'Project Initiation', desc: 'Submissions to review', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  GovernanceHead: {
-    title: 'Governance Head', job: 'Approve new programs so they receive a Program ID.',
-    links: [
-      { to: '/initiation', label: 'Project Initiation', desc: 'New programs to approve', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  CoEHead: {
-    title: 'CoE Head', job: 'Approve projects, create Project IDs and assign Project Managers.',
-    links: [
-      { to: '/initiation', label: 'Project Initiation', desc: 'Projects to approve and assign', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  BusinessUser: {
-    title: 'Business User', job: 'Upload the detailed BRD once a Project ID exists.',
-    links: [
-      { to: '/initiation', label: 'Project Initiation', desc: 'Projects awaiting a BRD', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  ProjectManager: {
-    title: 'Project Manager', job: 'Submit manpower estimates, tag resources, build the WBS and send it for approval.',
-    links: [
-      { to: '/planning', label: 'Project Planning', desc: 'Estimates, tagging and WBS', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  TeamMember: {
-    title: 'Team Member', job: 'See the full WBS of the projects you are tagged to.',
-    links: [
-      { to: '/planning', label: 'Project Planning', desc: 'Your projects and their WBS', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
-    ]
-  },
-  ReleaseManager: {
-    title: 'Release Manager', job: 'Complete the QA checklists assigned to you and record Pass or Fail.',
-    links: [
-      { to: '/quality', label: 'Quality Management', desc: 'Your QA checklists', icon: 'check' },
-      { to: '/execution', label: 'Project Execution', desc: 'Projects and WBS', icon: 'list' }
-    ]
-  },
-  ResourceManager: {
-    title: 'Resource Manager', job: 'Review resource tagging requests from Project Managers.',
-    links: [
-      { to: '/execution', label: 'Project Execution', desc: 'Tagging requests to review', icon: 'list' },
-      { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
     ]
   },
   Admin: {
@@ -148,7 +84,6 @@ const ROLE_HOME: Record<PersonaId, { title: string; job: string; links: RoleLink
       { to: '/governance', label: 'Governance', desc: 'Archetypes, WBS and activities', icon: 'gear' },
       { to: '/settings', label: 'Settings', desc: 'Sections and milestones', icon: 'grid' },
       { to: '/projects', label: 'Projects', desc: 'All projects, read-only', icon: 'list' },
-      { to: '/initiation', label: 'Project Initiation', desc: 'Demands to projects, read-only', icon: 'list' },
       { to: '/dashboards', label: 'Dashboards', desc: 'Overview', icon: 'chart' }
     ]
   }
@@ -245,7 +180,7 @@ export function HomePage() {
         kind = 'Enter'
       }
       if (kind) {
-        out.push({ key: inst.entry.id, kind, title: inst.part.partName, sub: `${inst.activity.name} · ${inst.row.milestoneId}`, due: inst.dates.end, to: `/activities/${inst.row.id}?part=${encodeURIComponent(inst.part.partNo)}` })
+        out.push({ key: inst.entry.id, kind, title: inst.part.partName, sub: `${inst.activity.name} · ${trialLabelOf(inst.row.milestoneId)}`, due: inst.dates.end, to: `/activities/${inst.row.id}?part=${encodeURIComponent(inst.part.partNo)}` })
       }
     }
     for (const a of attention) {
@@ -301,7 +236,7 @@ export function HomePage() {
         {/* ── My Work / My Modules ─────────────────────────────────────── */}
         <section className="flex min-h-[300px] flex-col rounded-2xl p-5 text-white shadow-[0_8px_24px_rgba(37,99,235,.25)]" style={{ background: 'linear-gradient(160deg,#1d4ed8,#2563eb 60%,#1e40af)' }} aria-label="My work">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="m-0 text-[13px] font-semibold">{hasMyWork(currentPersona) ? 'My Work' : 'My Modules'}</h2>
+            <h2 className="m-0 text-[13px] font-semibold">{hasMyWork(currentPersona) ? 'Workspace' : 'My Modules'}</h2>
             <Link to={hasMyWork(currentPersona) ? '/mywork' : home.links[0].to} className="text-[10.5px] font-medium text-white/85 hover:text-white">
               View all ›
             </Link>
@@ -310,7 +245,7 @@ export function HomePage() {
             {hasMyWork(currentPersona) ? (
               workGroups.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center rounded-xl bg-white/10 px-4 text-center text-[11.5px] text-white/85">
-                  Nothing is waiting for you in My Work.
+                  Nothing is waiting for you in the Workspace.
                 </div>
               ) : (
                 workGroups.map(({ g, mode }) => {
@@ -326,7 +261,7 @@ export function HomePage() {
                       <span className="inline-block h-9 w-9 flex-none rounded-full" style={{ background: `${col}22`, boxShadow: `inset 0 0 0 2px ${col}` }} aria-hidden="true" />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[11.5px] font-semibold">{g.activity.name}</span>
-                        <span className="block truncate text-[10.5px] text-[var(--color-muted)]">{g.milestoneId} · {n} part{n === 1 ? '' : 's'}{bits.length ? ` · ${bits.join(', ')}` : ''}</span>
+                        <span className="block truncate text-[10.5px] text-[var(--color-muted)]"><TrialName id={g.milestoneId} /> · {n} part{n === 1 ? '' : 's'}{bits.length ? ` · ${bits.join(', ')}` : ''}</span>
                       </span>
                       <span className="text-[var(--color-muted)]" aria-hidden="true">→</span>
                     </Link>

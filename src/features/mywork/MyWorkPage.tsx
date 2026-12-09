@@ -1,19 +1,27 @@
+import { followsMainPart } from '../../engine'
+import { TrialName, trialLabelOf } from '../trialLabel'
+import { CompactFilterBar } from './FilterBar'
+import type { LabeledOption } from './FilterBar'
 import { Icon as FbIcon } from '../../components/Icon'
 import { ActivityUpdatePanel } from '../activityupdate/ActivityUpdatePage'
-import { QuickRangeControl, inQuickRange, mrdInWindow, useQuickRange } from './quickRange'
+import { inQuickRange, mrdInWindow, useQuickRange } from './quickRange'
 import { picLabel } from '../../domain/people'
 import { CollapseButton, useCollapsed } from '../collapse'
-import { usePicViewMatch, PicViewSelect, PicViewProvider } from './picView'
-import { OverviewKpis, PriorityModels, PEND_ROLES, MINE_KEYS, mineBucket } from './OverviewTab'
+import { usePicViewMatch, PicViewProvider } from './picView'
+import { OverviewKpis, PriorityModels, PEND_ROLES, MINE_KEYS, OVERDUE_TILES, mineBucket } from './OverviewTab'
+import { SortableSections, useSortable } from '../sortable'
+import { MyScreen } from './MyScreen'
+import { activeModelNames } from '../../domain/projects'
 import type { PendRole, MineKey } from './OverviewTab'
 const MINE_LABEL: Record<MineKey, string> = {
   picUpdate: 'PIC data entry pending', vendorUpdate: 'Awaiting Vendor update',
   approvePIC: 'Awaiting PIC approval', approveSIC: 'Awaiting SIC approval', approveDPM: 'Awaiting DPM approval',
 }
 import { CalendarTab } from './CalendarTab'
-import { EMPTY_ATTR_SEL, PartAttrFilters, hasAttrSel, matchPartAttrs } from '../partAttrFilters'
+import { ALL_MARKETS, EMPTY_ATTR_SEL, PART_ATTR_FIELDS, hasAttrSel, isAllMarkets, matchMarket, matchPartAttrs } from '../partAttrFilters'
+import type { SearchPick } from './MasterSearch'
 import type { PartAttrSel } from '../partAttrFilters'
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useCallback, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell
@@ -35,7 +43,6 @@ import type { PartRecord } from '../../domain'
 import { BulkFillDialog } from '../bulk/BulkFillDialog'
 import { hasMyWork, isReturnedToPicBySic, isReturnedToVendor } from './workQueue'
 import { ReleasePanel } from './ReleasePanel'
-import { DelayPanel } from '../delay/DelayPanel'
 import { useIsMobile } from '../../hooks/useIsMobile'
 import { useApprovalRows } from './approvalRows'
 import type { ApprovalRow, ApprovalType } from './approvalRows'
@@ -44,7 +51,8 @@ import { useExceptionData } from '../exceptions/useExceptionData'
 import { DownloadMenu } from '../export/DownloadMenu'
 import { ExportSection } from '../export/ExportSection'
 import { useViewMode, ViewModeToggle } from '../viewmode'
-import { MultiSelect } from '../intake/MultiSelect'
+import { EMPTY_EXTRA, EXTRA_KEYS, LABELS, extraOptions, hasExtra, matchExtra } from './extraFilters'
+import type { ExtraSel } from './extraFilters'
 import { SortMenu } from './SortMenu'
 import type { SortDir } from './SortMenu'
 
@@ -56,6 +64,10 @@ const thCls = 'text-left px-3 py-2.5 font-medium text-[var(--color-muted)] white
 // Combined columns: Part = code + name, Vendor = code + name, Dates = trial + MRD + planned end,
 // Pending with = staff / vendor ID + name + role. Task = the next step from the activity's flow.
 type TableColKey = 'status' | 'part' | 'model' | 'vendor' | 'activity' | 'task' | 'dates' | 'pending'
+/** Overview sections in their default order (the user can drag them into another order). */
+// Activity Update is the default (first) section; it fills in whenever any filter is selected.
+const OV_SECTIONS = ['update', 'kpis', 'priority', 'list', 'insights']
+
 const TABLE_COLS: { key: TableColKey; label: string }[] = [
   { key: 'status', label: 'Status' },
   { key: 'part', label: 'Part' },
@@ -224,13 +236,16 @@ function ApprovalTable({
 
 /**
  * Merged Worklist: one card per item for the current role — the work they enter and the things they approve, at the
- * same granularity as before (one activity-part per card). A segment switches between "To enter" and "To approve".
+ * same granularity as before (one activity-part per card). Only items to approve are listed ("My Approvals").
  * Multi-select to approve in one go; clicking a card opens the activity form in a drawer.
  */
 interface WorkFilters {
   model: string[]; dept: string[]; milestone: string[]; pic: string[]
   partNo: string[]; vendorCode: string[]; activity: string[]
   attrs: PartAttrSel
+  market: string[]
+  /** Part-level filters from the "More filters" window (keyed by part field), applied to a row's part. */
+  partOk?: (partNo: string) => boolean
 }
 
 // Sort fields for the worklist (both card and table views use these).
@@ -269,6 +284,8 @@ function ApprovalsPanel({ filters, filterBar, inRange }: { filters: WorkFilters;
         if (!inSel(filters.partNo, r.partNo)) return false
         if (!inSel(filters.activity, r.title)) return false
         if (!matchPartAttrs(r, filters.attrs)) return false
+        if (!matchMarket(r, filters.market)) return false
+        if (filters.partOk && !filters.partOk(r.partNo)) return false
         if (inRange && !inRange(r)) return false
         return true
       }),
@@ -285,11 +302,6 @@ function ApprovalsPanel({ filters, filterBar, inRange }: { filters: WorkFilters;
   }, [filtered, sortKey, sortDir])
   const { activities, templateRows, transitionEntryState, advanceDeviation, decideDelayReasons, updateAction } = useQAStore()
   const { currentPersona } = usePersonaStore()
-  // ?seg= (from an Overview tile) opens a segment; 'sentback' = To enter, only items sent back for correction.
-  const [searchParams] = useSearchParams()
-  const segParam = searchParams.get('seg')
-  const [segment, setSegment] = useState<'all' | 'enter' | 'approve'>(segParam === 'approve' ? 'approve' : segParam === 'enter' || segParam === 'sentback' ? 'enter' : 'all')
-  const [sentBackOnly, setSentBackOnly] = useState(segParam === 'sentback')
   const [viewMode, setViewMode] = useViewMode('worklist')
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [notice, setNotice] = useState('')
@@ -300,9 +312,9 @@ function ApprovalsPanel({ filters, filterBar, inRange }: { filters: WorkFilters;
   const openActivity = openRow ? activities.find((a) => a.id === (templateRows.find((t) => t.id === openRow.rowId)?.activityId)) : undefined
   const openTemplateRow = openRow ? templateRows.find((t) => t.id === openRow.rowId) : undefined
 
-  const enterRows = rows.filter((r) => r.mode === 'enter')
+  // My Approvals lists only items to approve; data entry is done from My Work.
   const approveRows = rows.filter((r) => r.mode === 'approve')
-  const shown = segment === 'enter' ? enterRows.filter((r) => !sentBackOnly || r.statusLabel === 'Sent back') : segment === 'approve' ? approveRows : rows
+  const shown = approveRows
 
   const keys = useMemo(() => new Set(approveRows.map((r) => r.key)), [approveRows])
   const selected = useMemo(() => new Set([...picked].filter((k) => keys.has(k))), [picked, keys])
@@ -341,26 +353,13 @@ function ApprovalsPanel({ filters, filterBar, inRange }: { filters: WorkFilters;
   return (
     <div>
       {/* Filters + toolbar pin to the top of the scroll area while the cards scroll under them. */}
-      <div className="epmp-sticky-pane sticky top-0 z-20 -mx-4 -mt-1 px-4 pt-2 pb-3 lg:-mx-7 lg:px-7">
+      <div className="epmp-sticky-pane sticky top-0 z-20 -mx-4 -mt-1 px-4 pt-2 pb-3 lg:-mx-5 lg:px-5">
       {filterBar}
       <section className="epmp-card flex items-center gap-3 overflow-x-auto px-4 py-3">
-        <div className="flex-none">
-          <Tabs
-            activeId={segment}
-            onChange={(id) => { setSegment(id as 'all' | 'enter' | 'approve'); setSentBackOnly(false); setPicked(new Set()) }}
-            items={[
-              { id: 'all', label: 'All', badge: rows.length || undefined },
-              { id: 'enter', label: 'To enter', badge: enterRows.length || undefined },
-              { id: 'approve', label: 'To approve', badge: approveRows.length || undefined }
-            ]}
-          />
-        </div>
-        {sentBackOnly && segment === 'enter' && (
-          <button type="button" onClick={() => setSentBackOnly(false)} title="Show all items to enter"
-            className="inline-flex flex-none items-center gap-1 rounded-full bg-[#fef2f2] px-2.5 py-1 text-[10.5px] font-semibold text-[#dc2626] hover:brightness-95">
-            Sent back only <FbIcon name="close" size={11} />
-          </button>
-        )}
+        <h3 className="flex flex-none items-center gap-2 text-[12px] font-semibold text-[var(--color-text)]">
+          To approve
+          <span className="rounded-full bg-[var(--color-surface)] px-2 py-0.5 text-[10.5px] font-semibold tabular-nums text-[#344054]">{approveRows.length}</span>
+        </h3>
         <div className="ml-auto flex flex-none items-center gap-2">
           {notice && <span className="whitespace-nowrap text-[10.5px] text-emerald-700" role="status">{notice}</span>}
           <SortMenu options={WORK_SORT_OPTIONS} sortKey={sortKey} sortDir={sortDir} onChange={(k, d) => { setSortKey(k); setSortDir(d) }} />
@@ -441,68 +440,6 @@ function ApprovalsPanel({ filters, filterBar, inRange }: { filters: WorkFilters;
 // ── Workspace tile ────────────────────────────────────────────────────────────
 
 
-// ── Compact filter bar ─────────────────────────────────────────────────────
-
-interface LabeledOption { value: string; label: string }
-
-interface FilterBarProps {
-  model: string[]; setModel: (v: string[]) => void; modelOptions: string[]
-  dept: string[]; setDept: (v: string[]) => void; deptOptions: string[]
-  vendorCode: string[]; setVendorCode: (v: string[]) => void; vendorOptions: LabeledOption[]
-  milestone: string[]; setMilestone: (v: string[]) => void; milestoneOptions: string[]
-  pic: string[]; setPic: (v: string[]) => void; picOptions: LabeledOption[]
-  /** The PIC filter is hidden for the PIC, who picks whose work to see with the View dropdown at the top. */
-  showPic?: boolean
-  partNo: string[]; setPartNo: (v: string[]) => void; partOptions: LabeledOption[]
-  activity: string[]; setActivity: (v: string[]) => void; activityOptions: string[]
-  status: string[]; setStatus: (v: string[]) => void; statusOptions: string[]
-  attrs: PartAttrSel; setAttrs: (v: PartAttrSel) => void
-  /** Status (work bucket) is an Insights concept; the Worklist hides it. */
-  showStatus?: boolean
-  hasFilters: boolean; clearFilters: () => void
-  /** Shown at the start of the bar (e.g. the Back button). */
-  leading?: React.ReactNode
-}
-
-/**
- * Primary filters inline, the rest behind "More filters". Every filter is a multi-select (MultiSelect) so the
- * user can pick several values at once — nothing ticked means "All". Uses the shared MultiSelect for a look
- * that matches the Exception/Intake filter bars.
- */
-function CompactFilterBar(f: FilterBarProps) {
-  const [more, setMore] = useState(false)
-  const plain = (opts: string[]) => opts.map((o) => ({ value: o }))
-  return (
-    <section className="epmp-card mb-3 px-3 py-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {f.leading}
-        {f.showStatus && <MultiSelect label="Status" options={plain(f.statusOptions)} selected={f.status} onChange={f.setStatus} />}
-        <MultiSelect label="Model" options={plain(f.modelOptions)} selected={f.model} onChange={f.setModel} />
-        <MultiSelect label="Trial" options={plain(f.milestoneOptions)} selected={f.milestone} onChange={f.setMilestone} />
-        <MultiSelect label="Part" options={f.partOptions} selected={f.partNo} onChange={f.setPartNo} />
-        <MultiSelect label="Dept" options={plain(f.deptOptions)} selected={f.dept} onChange={f.setDept} />
-        <MultiSelect label="Vendor" options={f.vendorOptions} selected={f.vendorCode} onChange={f.setVendorCode} />
-        <PartAttrFilters value={f.attrs} onChange={f.setAttrs} />
-        <button
-          onClick={() => setMore((v) => !v)}
-          className={`ml-auto inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[10.5px] font-semibold ${more ? 'border-[var(--color-primary)] text-[var(--color-primary)]' : 'border-[var(--color-border)] text-[#344054]'} hover:bg-[#fafafa]`}
-        >
-          <FbIcon name="tools" size={12} /> More filters
-        </button>
-        {f.hasFilters && (
-          <button onClick={f.clearFilters} className="text-[10.5px] font-medium text-[var(--color-primary)] hover:underline">Clear</button>
-        )}
-      </div>
-      {more && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2">
-          <MultiSelect label="Activity" options={plain(f.activityOptions)} selected={f.activity} onChange={f.setActivity} />
-          {f.showPic && <MultiSelect label="PIC" options={f.picOptions} selected={f.pic} onChange={f.setPic} />}
-        </div>
-      )}
-    </section>
-  )
-}
-
 // ── Main page ──────────────────────────────────────────────────────────────────
 
 /** The PIC view (me / my department / a PIC) also narrows the shared delay, NG and deviation lists used below. */
@@ -510,15 +447,25 @@ export function MyWorkPage() {
   return <PicViewProvider><MyWorkPageInner /></PicViewProvider>
 }
 
+const inSelF = (sel: string[], v: string) => sel.length === 0 || sel.includes(v)
+
 function MyWorkPageInner() {
-  const { activities, entries, templateRows, models, partReleases, partAcks, picAssignments, updateEntryValues, transitionEntryState } = useQAStore()
+  const { activities, entries, templateRows, models, milestones, partReleases, partAcks, picAssignments, updateEntryValues, transitionEntryState } = useQAStore()
   const parts = useWorkParts()
+  // Parts SAP / ENOVIA deleted: off the work screens (useWorkParts), listed under "Part Deleted".
+  const storeParts = useQAStore((s) => s.parts)
+  const projects = useQAStore((s) => s.projects)
+  const deletedWorkParts = useMemo(() => {
+    const live = activeModelNames(projects)
+    return storeParts.filter((p) => p.sourceDeleted && !p.supersededBy && live.has(p.model))
+  }, [storeParts, projects])
   const inView = usePicViewMatch()
   const { currentPersona } = usePersonaStore()
+  const [filtersMini] = useCollapsed('mw-filters')
 
   // Four-tab information architecture: Overview (KPIs), My Actions (release/returns/delay), Worklist (all
   // assigned activities), Insights (performance charts). ?view= opens a specific tab (worklist/approvals legacy).
-  type MwTab = 'overview' | 'actions' | 'worklist' | 'insights' | 'calendar'
+  type MwTab = 'overview' | 'actions' | 'worklist' | 'insights' | 'calendar' | 'myscreen'
   // The tab and the Insights status live in the URL, so the browser / app Back button returns to where you were.
   const [searchParams, setSearchParams] = useSearchParams()
   const viewParam = searchParams.get('view')
@@ -526,7 +473,8 @@ function MyWorkPageInner() {
     viewParam === 'worklist' || viewParam === 'approvals' ? 'worklist'
       : viewParam === 'actions' ? 'actions'
       : viewParam === 'calendar' ? 'calendar'
-      : 'overview'
+      : viewParam === 'myscreen' ? 'myscreen'
+      : 'myscreen' // the landing tab: My Parts (the former My Screen)
   /** Switch tab (a new history entry); optionally pre-select an Insights status. */
   const setView = (t: MwTab, bucket?: WorkBucket, seg?: string) =>
     setSearchParams((prev) => {
@@ -542,6 +490,7 @@ function MyWorkPageInner() {
   const approvalRows = useApprovalRows()
   // Counts for the Overview KPIs and Activity snapshot.
   const { delays: excDelays } = useExceptionData()
+  const delayKeys = useMemo(() => new Set(excDelays.review.map((r) => `${r.item.rowId}|${r.item.partNo}`)), [excDelays.review])
 
   // Filters (the client's set). Multi-select: empty array = All. Vendor/Part/PIC are "code: name" pickers.
   const [fModel, setFModel] = useState<string[]>([])
@@ -553,6 +502,8 @@ function MyWorkPageInner() {
   const [fActivity, setFActivity] = useState<string[]>([]) // activity names
   const [fStatus, setFStatus] = useState<string[]>([]) // work bucket: Upcoming/Completed/Delayed/NG
   const [fAttrs, setFAttrs] = useState<PartAttrSel>(EMPTY_ATTR_SEL) // Part Category / Fuel Type
+  const [fMarket, setFMarket] = useState<string[]>(ALL_MARKETS) // Domestic / Export (both by default)
+  const [fExtra, setFExtra] = useState<ExtraSel>(EMPTY_EXTRA) // "More filters" window: Part / Vendor / People & departments
   // Workspace drill state.
   const [groupDim, setGroupDim] = useState<'model' | 'vendor' | 'department' | 'milestone'>('model')
   // ?ret= vendor | pic: the list shows only activities returned to the vendor (PIC) / to the PIC by the SIC.
@@ -579,6 +530,7 @@ function MyWorkPageInner() {
   const [chartClosed, toggleChart] = useCollapsed('ov-chart')
   const [listClosed, toggleList] = useCollapsed('ov-list')
   const [updateClosed, toggleUpdate] = useCollapsed('ov-update')
+  const ovSort = useSortable('ov-sections', OV_SECTIONS)
   // Insights "Open form" opens the activity form as a drawer over Insights (closing returns here, not the Activity page).
   const [openInstance, setOpenInstance] = useState<FilteredInstance | null>(null)
   // Insights bulk fill: ticked rows (key = templateRowId|partNo) + the dialog.
@@ -602,7 +554,8 @@ function MyWorkPageInner() {
       )
         .filter((i) => partInScope(i.part, currentPersona) && inView(i.part))
         .filter((i) => currentPersona !== 'Vendor' || isWorkableByVendor(i.part.partNo, partReleases, partAcks))
-        .filter((i) => !i.notApplicable),
+        // Bundled parts that follow their main part are worked there, so they are not separate tasks.
+        .filter((i) => !i.notApplicable && !followsMainPart(i)),
     [entries, activities, parts, templateRows, models, currentPersona, partReleases, partAcks, inView]
   )
   // Quick date filter for the whole page (MRDs in next 30 days / Activities due in next 30 days / All).
@@ -628,7 +581,12 @@ function MyWorkPageInner() {
   const opt = (vals: string[]) => Array.from(new Set(vals.filter(Boolean))).sort()
   const modelOptions = useMemo(() => opt(allInstances.map((i) => i.part.model)), [allInstances])
   const deptOptions = useMemo(() => opt(allInstances.map((i) => i.part.department || 'Other')), [allInstances])
-  const milestoneOptions = useMemo(() => opt(allInstances.map((i) => i.row.milestoneId)), [allInstances])
+  // Every trial (PP, MPP, SOP …) in trial order, also one with no activities yet.
+  const milestoneOptions = useMemo(() => {
+    const ids = [...new Set([...milestones.map((m) => m.id), ...allInstances.map((i) => i.row.milestoneId)])]
+    const k = (id: string) => { const n = milestones.findIndex((m) => m.id === id); return n < 0 ? 99 : n }
+    return ids.sort((a, b) => k(a) - k(b))
+  }, [allInstances, milestones])
   const activityOptions = useMemo(() => opt(allInstances.map((i) => i.activity.name)), [allInstances])
   // Merged "code: name" pickers — one row per distinct code, value = code (or name for PIC).
   const uniqBy = <T,>(rows: T[], key: (r: T) => string) => {
@@ -646,6 +604,58 @@ function MyWorkPageInner() {
       .map((i) => ({ value: i.part.partNo, label: `${i.part.partNo}: ${i.part.partName}` })).sort((a, b) => a.label.localeCompare(b.label)),
     [allInstances, fModel]
   )
+  // Choosing models ticks all of their parts in the Part filter (untick any to narrow it); no model = no part filter.
+  const chooseModels = (next: string[]) => {
+    setFModel(next)
+    setFPartNo(next.length ? [...new Set(allInstances.filter((i) => next.includes(i.part.model)).map((i) => i.part.partNo))] : [])
+  }
+  // Master search: every part of the user's scope (the Part filter's options follow the chosen models).
+  const allPartOptions = useMemo<LabeledOption[]>(
+    () => uniqBy(allInstances, (i) => i.part.partNo).map((i) => ({ value: i.part.partNo, label: `${i.part.partNo}: ${i.part.partName} (${i.part.model})` })).sort((a, b) => a.label.localeCompare(b.label)),
+    [allInstances]
+  )
+  // Apply several search picks in one update. A picked part also selects its model and narrows the Part filter to the
+  // picked parts; a picked model (without parts) ticks all its parts, as the Model filter does.
+  const applySearch = (picks: SearchPick[]) => {
+    const by = (k: string) => picks.filter((x) => x.facet === k).map((x) => x.value)
+    const union = (a: string[], b: string[]) => [...new Set([...a, ...b])]
+    const partsPicked = by('part')
+    const modelOfPart = (no: string) => allInstances.find((i) => i.part.partNo === no)?.part.model
+    const models = union(fModel, union(by('model'), partsPicked.map(modelOfPart).filter((m): m is string => !!m)))
+    const partsOf = (ms: string[]) => [...new Set(allInstances.filter((i) => ms.includes(i.part.model)).map((i) => i.part.partNo))]
+    if (partsPicked.length) {
+      // Earlier "all parts of the model" ticks are replaced by the parts asked for; hand-picked parts stay.
+      const prevAll = fModel.length > 0 && partsOf(fModel).every((n) => fPartNo.includes(n))
+      setFModel(models)
+      setFPartNo(union(prevAll ? [] : fPartNo, partsPicked))
+    } else if (by('model').length) chooseModels(models)
+    const add = (k: string, set: (fn: (prev: string[]) => string[]) => void) => { const v = by(k); if (v.length) set((prev) => union(prev, v)) }
+    add('status', setFStatus)
+    add('trial', setFMilestone)
+    add('vendor', setFVendorCode)
+    add('dept', setFDept)
+    add('activity', setFActivity)
+    add('pic', setFPic)
+    const attrPicks = PART_ATTR_FIELDS.filter((af) => by(af.key).length)
+    if (attrPicks.length) setFAttrs((prev) => ({ ...prev, ...Object.fromEntries(attrPicks.map((af) => [af.key, union(prev[af.key], by(af.key))])) }))
+    const xs = picks.filter((x) => x.facet.startsWith('x:'))
+    if (xs.length) setFExtra((prev) => { const n = { ...prev }; for (const x of xs) { const k = x.facet.slice(2); n[k] = union(n[k] ?? [], [x.value]) } return n })
+    if (by('market').length) setFMarket((prev) => (isAllMarkets(prev) ? by('market') : union(prev, by('market'))))
+  }
+  const removeSearch = ({ facet, value }: SearchPick) => {
+    const drop = (prev: string[]) => prev.filter((x) => x !== value)
+    if (facet === 'model') chooseModels(drop(fModel))
+    else if (facet === 'part') setFPartNo(drop)
+    else if (facet === 'status') setFStatus(drop)
+    else if (facet === 'trial') setFMilestone(drop)
+    else if (facet === 'vendor') setFVendorCode(drop)
+    else if (facet === 'dept') setFDept(drop)
+    else if (facet === 'activity') setFActivity(drop)
+    else if (facet === 'pic') setFPic(drop)
+    else if (facet.startsWith('x:')) setFExtra((prev) => ({ ...prev, [facet.slice(2)]: (prev[facet.slice(2)] ?? []).filter((x) => x !== value) }))
+    else if (facet === 'market') setFMarket((prev) => { const n = drop(prev); return n.length ? n : ALL_MARKETS })
+    else if (PART_ATTR_FIELDS.some((af) => af.key === facet)) setFAttrs((prev) => ({ ...prev, [facet]: drop(prev[facet as keyof PartAttrSel]) }))
+  }
   const picOptions = useMemo<LabeledOption[]>(
     () => uniqBy(allInstances, (i) => getPicOn(i.part, picAssignments, DEMO_TODAY).name)
       .map((i) => { const name = getPicOn(i.part, picAssignments, DEMO_TODAY).name; return { value: name, label: picLabel(name) } })
@@ -653,10 +663,44 @@ function MyWorkPageInner() {
     [allInstances, picAssignments]
   )
 
-  const hasFilters = [fModel, fDept, fMilestone, fPic, fVendorCode, fPartNo, fActivity, fStatus].some((v) => v.length > 0) || hasAttrSel(fAttrs)
+  // Values for the "More filters" window, over the parts in this role's scope.
+  const extraOpts = useMemo(
+    () => extraOptions(parts.filter((p) => !p.supersededBy && partInScope(p, currentPersona)), models, picAssignments),
+    [parts, currentPersona, models, picAssignments]
+  )
+  const partByNo = useMemo(() => new Map(parts.map((p) => [p.partNo, p])), [parts])
+  /** My Approvals rows: the part behind a row must pass the "More filters" fields. */
+  const approvalPartOk = useMemo(
+    () => (hasExtra(fExtra) ? (no: string) => { const p = partByNo.get(no); return !!p && matchExtra(p, fExtra, models, picAssignments) } : undefined),
+    [fExtra, partByNo, models, picAssignments]
+  )
+  /** Part Allocation: every part-level filter (no trial / activity / status there). */
+  const partFilter = useCallback(
+    (p: PartRecord) =>
+      inSelF(fModel, p.model) && inSelF(fDept, p.department || 'Other') && inSelF(fVendorCode, p.vendorCode) &&
+      inSelF(fPic, getPicOn(p, picAssignments, DEMO_TODAY).name) && inSelF(fPartNo, p.partNo) &&
+      matchPartAttrs(p, fAttrs) && matchMarket(p, fMarket) && matchExtra(p, fExtra, models, picAssignments),
+    [fModel, fDept, fVendorCode, fPic, fPartNo, fAttrs, fMarket, fExtra, models, picAssignments]
+  )
+
+  const hasFilters = hasExtra(fExtra) || [fModel, fDept, fMilestone, fPic, fVendorCode, fPartNo, fActivity, fStatus].some((v) => v.length > 0) || hasAttrSel(fAttrs) || !isAllMarkets(fMarket)
+  // The filters in force as short labels (My Parts shows insights for them).
+  const filterChips = useMemo(() => {
+    const chip = (label: string, vals: string[], show: (v: string) => string = (v) => v) =>
+      vals.length === 0 ? [] : [`${label}: ${vals.length <= 2 ? vals.map(show).join(', ') : `${vals.length} selected`}`]
+    // A model choice ticks all its parts; then the Part filter isn't a separate choice.
+    const allPartsOfModels = fModel.length > 0 && allInstances.filter((i) => fModel.includes(i.part.model)).every((i) => fPartNo.includes(i.part.partNo))
+    return [
+      ...chip('Status', fStatus), ...chip('Model', fModel), ...chip('Trial', fMilestone, trialLabelOf),
+      ...(allPartsOfModels ? [] : chip('Part', fPartNo)), ...chip('Dept', fDept), ...chip('Vendor', fVendorCode),
+      ...PART_ATTR_FIELDS.flatMap((af) => chip(af.label, fAttrs[af.key])),
+      ...(isAllMarkets(fMarket) ? [] : chip('Market', fMarket)), ...chip('Activity', fActivity), ...chip('PIC', fPic),
+      ...EXTRA_KEYS.flatMap((k) => chip(k === 'status' ? 'Part status' : (LABELS[k] ?? k), fExtra[k] ?? [])),
+    ]
+  }, [fExtra, fStatus, fModel, fMilestone, fPartNo, fDept, fVendorCode, fAttrs, fMarket, fActivity, fPic, allInstances])
   function clearFilters() {
     setFModel([]); setFDept([]); setFMilestone([]); setFPic([])
-    setFPartNo([]); setFVendorCode([]); setFActivity([]); setFStatus([]); setFAttrs(EMPTY_ATTR_SEL)
+    setFPartNo([]); setFVendorCode([]); setFActivity([]); setFStatus([]); setFAttrs(EMPTY_ATTR_SEL); setFMarket(ALL_MARKETS); setFExtra(EMPTY_EXTRA)
   }
   // Multi-select match: an empty picker means "All"; otherwise the value must be one of the ticked ones.
   const inSel = (sel: string[], v: string) => sel.length === 0 || sel.includes(v)
@@ -674,9 +718,21 @@ function MyWorkPageInner() {
         if (!inSel(fActivity, i.activity.name)) return false
         if (!inSel(fStatus, workBucket(i) ?? '')) return false
         if (!matchPartAttrs(i.part, fAttrs)) return false
+        if (!matchMarket(i.part, fMarket)) return false
+        if (!matchExtra(i.part, fExtra, models, picAssignments)) return false
         return true
       }),
-    [allInstances, fDept, fMilestone, fVendorCode, fPic, fPartNo, fActivity, fStatus, fAttrs, picAssignments]
+    [allInstances, fDept, fMilestone, fVendorCode, fPic, fPartNo, fActivity, fStatus, fAttrs, fMarket, fExtra, models, picAssignments]
+  )
+  // The Priorities tab ranks over every filter except Model, Part and Vendor, so its lists stay whole while one is picked.
+  const priorityInstances = useMemo(
+    () =>
+      allInstances.filter((i) =>
+        inSel(fDept, i.part.department || 'Other') && inSel(fMilestone, i.row.milestoneId) && inSel(fPic, getPicOn(i.part, picAssignments, DEMO_TODAY).name) &&
+        inSel(fActivity, i.activity.name) && inSel(fStatus, workBucket(i) ?? '') && matchPartAttrs(i.part, fAttrs) && matchMarket(i.part, fMarket) &&
+        matchExtra(i.part, fExtra, models, picAssignments)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allInstances, fDept, fMilestone, fPic, fActivity, fStatus, fAttrs, fMarket, fExtra, models, picAssignments]
   )
   const instances = useMemo(() => instancesAllModels.filter((i) => inSel(fModel, i.part.model)), [instancesAllModels, fModel]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -685,11 +741,20 @@ function MyWorkPageInner() {
     () => parts.filter((p) =>
       !p.supersededBy && partInScope(p, currentPersona) && inView(p) && partInRange(p) &&
       inSel(fDept, p.department || 'Other') && inSel(fVendorCode, p.vendorCode) &&
-      inSel(fPic, getPicOn(p, picAssignments, DEMO_TODAY).name) && inSel(fPartNo, p.partNo) && matchPartAttrs(p, fAttrs)),
+      inSel(fPic, getPicOn(p, picAssignments, DEMO_TODAY).name) && inSel(fPartNo, p.partNo) && matchPartAttrs(p, fAttrs) && matchMarket(p, fMarket) && matchExtra(p, fExtra, models, picAssignments)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [parts, currentPersona, fDept, fVendorCode, fPic, fPartNo, fAttrs, picAssignments, inView, rangePartNos, range, models]
+    [parts, currentPersona, fDept, fVendorCode, fPic, fPartNo, fAttrs, fMarket, fExtra, picAssignments, inView, rangePartNos, range, models]
   )
   const overviewParts = useMemo(() => partsAllModels.filter((p) => inSel(fModel, p.model)), [partsAllModels, fModel]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Deleted parts under the same filters (not the date range or Part filter: deleted parts have no open activities).
+  const deletedParts = useMemo(
+    () => deletedWorkParts.filter((p) =>
+      partInScope(p, currentPersona) && inView(p) && inSel(fModel, p.model) &&
+      inSel(fDept, p.department || 'Other') && inSel(fVendorCode, p.vendorCode) &&
+      inSel(fPic, getPicOn(p, picAssignments, DEMO_TODAY).name) && matchPartAttrs(p, fAttrs) && matchMarket(p, fMarket) && matchExtra(p, fExtra, models, picAssignments)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [deletedWorkParts, currentPersona, fModel, fDept, fVendorCode, fPic, fAttrs, fMarket, fExtra, picAssignments, inView]
+  )
   // Workspace rollups.
   const groups = useMemo(() => workspaceGroups(instances, groupDim), [instances, groupDim])
 
@@ -723,7 +788,7 @@ function MyWorkPageInner() {
     switch (key) {
       case 'part': return `${i.part.partNo} ${i.part.partName}`
       case 'vendor': return `${i.part.vendorCode} ${i.part.vendorName}`
-      case 'dates': return `${i.row.milestoneId} ${mrdOf(i) ? fmtDate(mrdOf(i)!) : ''} ${plannedText(i)}`
+      case 'dates': return `${trialLabelOf(i.row.milestoneId)} ${mrdOf(i) ? fmtDate(mrdOf(i)!) : ''} ${plannedText(i)}`
       case 'pending': return pendOf(i) ? `${pendOf(i)!.name} ${PERSONA_LABEL[pendOf(i)!.role]}` : ''
       case 'task': return taskFor(i) ?? ''
       default: return cellValue(i, key)
@@ -792,6 +857,8 @@ function MyWorkPageInner() {
     else { setSortKey(key); setSortDir('asc') }
   }
   const anyColFilter = Object.values(colFilters).some(Boolean)
+  // Activity Update lists the same items as the parts list, once any filter is selected (bar, search, tile or column).
+  const updateActive = hasFilters || anyColFilter || !!(selectedBucket || returnedFilter || pendFilter || mineFilter || selectedGroup)
 
   // Approvals follow the quick filter: entry / validation items by their activity, other items by their part.
   const inRangeKeys = useMemo(() => new Set(allInstances.map((i) => `${i.row.id}|${i.part.partNo}`)), [allInstances])
@@ -803,15 +870,16 @@ function MyWorkPageInner() {
   if (!hasMyWork(currentPersona)) {
     return (
       <div>
-        <PageHeader title="My Workspace" section="Workspace" description="A worklist for Vendors and PICs." />
-        <Card><p className="py-6 text-center text-sm text-[var(--color-muted)]">My Work is available to the Vendor, PIC, SIC and DPM roles. Switch persona to see it.</p></Card>
+        <PageHeader title="Workspace" section="Workspace" description="A worklist for Vendors and PICs." />
+        <Card><p className="py-6 text-center text-sm text-[var(--color-muted)]">The Workspace is available to the Vendor, PIC, SIC and DPM roles. Switch persona to see it.</p></Card>
       </div>
     )
   }
 
 
   // ── Worklist (merged): everything for this role — work to enter + things to approve ──
-  const worklistCount = approvalInRange ? approvalRows.filter(approvalInRange).length : approvalRows.length
+  const approveOnly = approvalRows.filter((r) => r.mode === 'approve')
+  const worklistCount = approvalInRange ? approveOnly.filter(approvalInRange).length : approveOnly.length
   const effectiveView = view
 
   // From an Overview KPI: switch to the right tab, pre-apply the bucket filter (Insights), and scroll to the queue.
@@ -832,13 +900,35 @@ function MyWorkPageInner() {
       }, { replace: true })
     }
     else setView(tab, payload?.bucket, payload?.seg)
-    const anchor = payload?.bucket || payload?.ret || payload?.pend || payload?.mine || tab === 'overview' ? 'mw-detail' : payload?.focus === 'delay' ? 'mw-delay' : payload?.focus === 'release' ? 'mw-release' : null
+    const anchor = payload?.bucket || payload?.ret || payload?.pend || payload?.mine || tab === 'overview' ? 'mw-detail' : payload?.focus === 'release' ? 'mw-release' : null
     if (anchor) {
       // Wait for the tab's content to render, then bring the target queue into view.
       setTimeout(() => document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60)
     }
   }
 
+  // Activity Update: on My Work (first section) and on My Parts (below the dashboards), driven by the filters.
+  const renderActivityUpdate = (src?: { label: string; items: FilteredInstance[] } | null) => {
+    const items = src ? src.items : tableRows
+    const active = src ? true : updateActive
+    return (
+          <section id="mw-update" className="epmp-card p-3" aria-label="Activity Update">
+            <div className={`flex flex-wrap items-center gap-2 ${updateClosed ? '' : 'mb-3'}`}>
+              <h3 className="mr-1 text-[13px] font-semibold text-[var(--color-text)]">Activity Update</h3>
+              {!updateClosed && <span className="text-[10.5px] text-[var(--color-muted)]">{src ? <>Shows the activities of <strong className="text-[#344054]">{src.label}</strong> (the dashboard at the top)</> : 'Shows the activities of whatever the filters above select (and any KPI tile you click)'}</span>}
+              <span className="ml-auto"><CollapseButton collapsed={updateClosed} onToggle={toggleUpdate} label="Activity Update" /></span>
+            </div>
+            {!updateClosed && (!active ? (
+              <p className="rounded-lg border border-dashed border-[var(--color-border)] px-4 py-6 text-center text-[11.5px] text-[var(--color-muted)]">
+                Select <strong>any filter</strong> above (model, part, vendor, trial, status… or use the search), or click a KPI tile, to list those activities here and update them together.
+              </p>
+            ) : (
+              <ActivityUpdatePanel instances={items} partCount={new Set(items.map((i) => i.part.partNo)).size} trials={fMilestone.length ? fMilestone : undefined} />
+            ))}
+          </section>
+    )
+  }
+  const activityUpdateSection = renderActivityUpdate()
   const groupDimLabel = { model: 'Model', vendor: 'Vendor', department: 'Department', milestone: 'Trial status' }[groupDim]
 
   return (
@@ -846,30 +936,29 @@ function MyWorkPageInner() {
       {/* No page header here — the four-tab bar is the page's own heading. The 30-day toggle sits beside it. */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
-        {effectiveView !== 'overview' && <BackButton />}
+        <BackButton />
         <Tabs
           activeId={effectiveView}
           onChange={(id) => setView(id as MwTab)}
           items={[
-            { id: 'overview', label: 'Overview' },
-            { id: 'actions', label: 'My Actions', badge: (releaseCounts.pending + releaseCounts.returned + excDelays.review.length) || undefined },
-            { id: 'worklist', label: 'Approvals', badge: worklistCount || undefined },
-            { id: 'calendar', label: 'Calendar' }
+            { id: 'myscreen', label: 'My Parts' },
+            { id: 'actions', label: 'Part Allocation', badge: (releaseCounts.pending + releaseCounts.returned) || undefined },
+            { id: 'worklist', label: 'My Approvals', badge: worklistCount || undefined },
+            { id: 'calendar', label: 'My Calendar' }
           ]}
         />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <QuickRangeControl />
-          <PicViewSelect />
-          <DownloadMenu title={`My Workspace – ${{ overview: 'Overview', actions: 'My Actions', worklist: 'Approvals', insights: 'Overview', calendar: 'Calendar' }[effectiveView]}`} />
+          <span id="mw-filter-slot" className="flex items-center" />
+          <DownloadMenu title={`Workspace – ${{ overview: 'My Work', actions: 'Part Allocation', worklist: 'My Approvals', insights: 'My Work', calendar: 'My Calendar', myscreen: 'My Parts' }[effectiveView]}`} />
         </div>
       </div>
 
       {/* Filters — shown on Insights (charts); the Worklist renders its own sticky filter bar */}
-      {effectiveView === 'overview' && (
-      <div className="epmp-sticky-pane sticky top-0 z-20 -mx-4 -mt-1 px-4 pt-2 pb-1 lg:-mx-7 lg:px-7">
-        <CompactFilterBar
-          model={fModel} setModel={setFModel} modelOptions={modelOptions}
+      {effectiveView === 'myscreen' && (
+      <div className={filtersMini ? 'hidden' : 'epmp-sticky-pane sticky top-0 z-20 -mx-4 -mt-1 px-4 pt-2 pb-1 lg:-mx-5 lg:px-5'}>
+        <CompactFilterBar miniSlotId="mw-filter-slot"
+          model={fModel} setModel={chooseModels} modelOptions={modelOptions}
           dept={fDept} setDept={setFDept} deptOptions={deptOptions}
           vendorCode={fVendorCode} setVendorCode={setFVendorCode} vendorOptions={vendorOptions}
           milestone={fMilestone} setMilestone={setFMilestone} milestoneOptions={milestoneOptions}
@@ -877,8 +966,7 @@ function MyWorkPageInner() {
           partNo={fPartNo} setPartNo={setFPartNo} partOptions={partOptions}
           activity={fActivity} setActivity={setFActivity} activityOptions={activityOptions}
           status={fStatus} setStatus={setFStatus} statusOptions={[...WORK_BUCKETS]} showStatus
-          leading={<BackButton />}
-          attrs={fAttrs} setAttrs={setFAttrs}
+          attrs={fAttrs} setAttrs={setFAttrs} market={fMarket} setMarket={setFMarket} extra={fExtra} setExtra={setFExtra} extraOpts={extraOpts} allPartOptions={allPartOptions} onSearchApply={applySearch} onSearchRemove={removeSearch}
           hasFilters={hasFilters} clearFilters={clearFilters}
         />
       </div>
@@ -886,11 +974,11 @@ function MyWorkPageInner() {
 
       {effectiveView === 'worklist' ? (
         <ExportSection id="mw-worklist" label="Worklist / Approval"><ApprovalsPanel
-          filters={{ model: fModel, dept: fDept, milestone: fMilestone, pic: fPic, partNo: fPartNo, vendorCode: fVendorCode, activity: fActivity, attrs: fAttrs }}
+          filters={{ model: fModel, dept: fDept, milestone: fMilestone, pic: fPic, partNo: fPartNo, vendorCode: fVendorCode, activity: fActivity, attrs: fAttrs, market: fMarket, partOk: approvalPartOk }}
           inRange={approvalInRange}
           filterBar={
-            <CompactFilterBar
-              model={fModel} setModel={setFModel} modelOptions={modelOptions}
+            <CompactFilterBar miniSlotId="mw-filter-slot"
+              model={fModel} setModel={chooseModels} modelOptions={modelOptions}
               dept={fDept} setDept={setFDept} deptOptions={deptOptions}
               vendorCode={fVendorCode} setVendorCode={setFVendorCode} vendorOptions={vendorOptions}
               milestone={fMilestone} setMilestone={setFMilestone} milestoneOptions={milestoneOptions}
@@ -898,57 +986,79 @@ function MyWorkPageInner() {
               partNo={fPartNo} setPartNo={setFPartNo} partOptions={partOptions}
               activity={fActivity} setActivity={setFActivity} activityOptions={activityOptions}
               status={fStatus} setStatus={setFStatus} statusOptions={[...WORK_BUCKETS]}
-              attrs={fAttrs} setAttrs={setFAttrs}
+              attrs={fAttrs} setAttrs={setFAttrs} market={fMarket} setMarket={setFMarket} extra={fExtra} setExtra={setFExtra} extraOpts={extraOpts} allPartOptions={allPartOptions} onSearchApply={applySearch} onSearchRemove={removeSearch}
           hasFilters={hasFilters} clearFilters={clearFilters}
             />
           }
         /></ExportSection>
+      ) : effectiveView === 'myscreen' ? (
+        <>
+          <ExportSection id="mw-myscreen" label="My Parts"><MyScreen instances={instances} parts={overviewParts} onOpen={setOpenInstance} filters={filterChips} trials={fMilestone.length ? fMilestone : undefined} delayKeys={delayKeys}
+            priority={{
+              instances: priorityInstances, selModels: fModel, selParts: fPartNo, selVendors: fVendorCode,
+              onModel: (m) => chooseModels(fModel.length === 1 && fModel[0] === m ? [] : [m]),
+              onPart: (no) => setFPartNo(fPartNo.length === 1 && fPartNo[0] === no ? [] : [no]),
+              onVendor: (c) => setFVendorCode(fVendorCode.length === 1 && fVendorCode[0] === c ? [] : [c]),
+            }} /></ExportSection>
+        </>
       ) : effectiveView === 'calendar' ? (
-        <ExportSection id="mw-calendar" label="Calendar"><CalendarTab instances={allInstances} onOpen={setOpenInstance} /></ExportSection>
+        <ExportSection id="mw-calendar" label="Calendar"><CalendarTab instances={allInstances} onOpen={setOpenInstance} modelNames={modelOptions} /></ExportSection>
       ) : effectiveView === 'actions' ? (
         <>
-          {/* Release handshake + delay reason approvals — the PIC's transactional approvals */}
-          <ExportSection id="mw-release-sec" label="Release to vendor"><div id="mw-release"><ReleasePanel /></div></ExportSection>
-          <ExportSection id="mw-delay-sec" label="Delay reasons"><div id="mw-delay"><DelayPanel /></div></ExportSection>
+          {/* Release handshake (delay reasons are reviewed in My Approvals and Exception Management) */}
+          <div className={filtersMini ? 'hidden' : 'epmp-sticky-pane sticky top-0 z-20 -mx-4 -mt-1 px-4 pt-2 pb-1 lg:-mx-5 lg:px-5'}>
+            <CompactFilterBar partLevelOnly miniSlotId="mw-filter-slot"
+              model={fModel} setModel={chooseModels} modelOptions={modelOptions}
+              dept={fDept} setDept={setFDept} deptOptions={deptOptions}
+              vendorCode={fVendorCode} setVendorCode={setFVendorCode} vendorOptions={vendorOptions}
+              milestone={fMilestone} setMilestone={setFMilestone} milestoneOptions={milestoneOptions}
+              pic={fPic} setPic={setFPic} picOptions={picOptions} showPic={currentPersona !== 'PIC'}
+              partNo={fPartNo} setPartNo={setFPartNo} partOptions={partOptions}
+              activity={fActivity} setActivity={setFActivity} activityOptions={activityOptions}
+              status={fStatus} setStatus={setFStatus} statusOptions={[...WORK_BUCKETS]}
+              attrs={fAttrs} setAttrs={setFAttrs} market={fMarket} setMarket={setFMarket} extra={fExtra} setExtra={setFExtra} extraOpts={extraOpts} allPartOptions={allPartOptions} onSearchApply={applySearch} onSearchRemove={removeSearch}
+              hasFilters={hasFilters} clearFilters={clearFilters}
+            />
+          </div>
+          <ExportSection id="mw-release-sec" label="Part Allocation Screen"><div id="mw-release"><ReleasePanel partFilter={partFilter} /></div></ExportSection>
         </>
       ) : (
-        <>
-          {/* Overview: Parts / Activities / Models in one row; the chart beside the priority models; then the list */}
+        // Overview sections, in the order the user dragged them into (grip in the left gutter).
+        <SortableSections sort={ovSort} sections={[
+          { id: 'kpis', label: 'KPI cards', node: (
             <OverviewKpis
               instances={instances}
               parts={overviewParts}
-              pendingRelease={releaseCounts.pending}
-              awaitingAck={releaseCounts.awaitingAck}
-              returned={releaseCounts.returned}
+              deletedParts={deletedParts.length}
+              onScope={(pick) => {
+                // Select them in the filters, then open Activity Update on those parts.
+                setFModel(pick.models)
+                setFPartNo(pick.parts)
+                setFStatus(pick.status ? [pick.status] : [])
+                if (updateClosed) toggleUpdate()
+                setTimeout(() => document.getElementById('mw-update')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 80)
+              }}
+              onShowDeleted={() => {
+                // Deleted parts live in Part Allocation (recalled from the vendor automatically).
+                setSearchParams((prev) => { const n = new URLSearchParams(prev); n.set('view', 'actions'); n.set('slice', 'deleted'); return n })
+                setTimeout(() => document.getElementById('mw-release')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60)
+              }}
               delayReviews={excDelays.review.length}
               onGo={goFromOverview}
             />
-          {/* Models above the chart */}
-          <PriorityModels instances={instancesAllModels} parts={partsAllModels} className="mb-3" selected={fModel}
+          ) },
+          { id: 'priority', label: 'Priority models', node: (
+          <PriorityModels instances={instancesAllModels} parts={partsAllModels} selected={fModel}
             onPick={(m) => {
               // Same page: the card filters the list below by model (click again to clear).
-              setFModel((cur) => (cur.length === 1 && cur[0] === m ? [] : [m]))
+              chooseModels(fModel.length === 1 && fModel[0] === m ? [] : [m])
               setTimeout(() => document.getElementById('mw-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60)
             }} />
-
-
-          {/* Activity Update: driven by the page filters (Model → Trial → Part in the filter bar above). */}
-          <section className="epmp-card mb-3 p-3" aria-label="Activity Update">
-            <div className={`flex flex-wrap items-center gap-2 ${updateClosed ? '' : 'mb-3'}`}>
-              <h3 className="mr-1 text-[13px] font-semibold text-[var(--color-text)]">Activity Update</h3>
-              {!updateClosed && <span className="text-[10.5px] text-[var(--color-muted)]">Uses the Model, Trial and Part filters above</span>}
-              <span className="ml-auto"><CollapseButton collapsed={updateClosed} onToggle={toggleUpdate} label="Activity Update" /></span>
-            </div>
-            {!updateClosed && (fModel.length === 0 || fPartNo.length === 0 ? (
-              <p className="rounded-lg border border-dashed border-[var(--color-border)] px-4 py-6 text-center text-[11.5px] text-[var(--color-muted)]">
-                Select one or more <strong>models</strong> and <strong>parts</strong> in the filters above (and optionally a <strong>trial</strong>) to update their activities together.
-              </p>
-            ) : (
-              <ActivityUpdatePanel instances={instances} partCount={new Set(instances.map((i) => i.part.partNo)).size} />
-            ))}
-          </section>
-
-          {/* Detail table — appears for the selected bucket/group (KPI/NG drill lands here) */}
+          ) },
+          // Activity Update: driven by the page filters (Model → Trial → Part in the filter bar above).
+          { id: 'update', label: 'Activity Update', node: activityUpdateSection },
+          // Detail table — appears for the selected bucket/group (KPI/NG drill lands here)
+          { id: 'list', label: 'Parts list', node: (<>
           <div id="mw-detail" />
           <ExportSection id="mw-ins-detail" label="Insights – parts detail"><Card flush className="!overflow-visible">
             <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-4 py-3">
@@ -956,7 +1066,7 @@ function MyWorkPageInner() {
                 {selectedBucket ? (
                   <span className="inline-flex items-center gap-1.5">
                     <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: WORK_BUCKET_COLORS[selectedBucket] }} />
-                    {selectedBucket} parts
+                    {selectedBucket === 'Delayed' && mineFilter ? OVERDUE_TILES.find(([k]) => k === mineFilter)?.[1] : `${selectedBucket} parts`}
                   </span>
                 ) : returnedFilter ? (returnedFilter === 'vendor' ? 'Returned to vendor' : 'Returned to PIC') : pendFilter ? `Pending at ${PERSONA_LABEL[pendFilter] ?? pendFilter}` : mineFilter ? MINE_LABEL[mineFilter] : 'All parts'}
                 {selectedGroup ? <span className="text-[var(--color-muted)]"> · {selectedGroup}</span> : ''}
@@ -1013,7 +1123,7 @@ function MyWorkPageInner() {
                           style={{ background: `${WORK_BUCKET_COLORS[b]}1a`, color: WORK_BUCKET_COLORS[b] }}>
                           <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: WORK_BUCKET_COLORS[b] }} />{b}
                         </span>
-                        <span className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">{i.row.milestoneId}</span>
+                        <span className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary"><TrialName id={i.row.milestoneId} /></span>
                       </div>
                       <div>
                         <div className="text-[12px] font-semibold text-[var(--color-text)]">{i.activity.name}</div>
@@ -1114,7 +1224,7 @@ function MyWorkPageInner() {
                           dates: (
                         <td className="px-3 py-2 whitespace-nowrap text-[10.5px]">
                           <div className="flex items-center gap-1.5">
-                            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">{i.row.milestoneId}</span>
+                            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary"><TrialName id={i.row.milestoneId} /></span>
                             <span className="text-[var(--color-muted)]">MRD {mrdOf(i) ? fmtDate(mrdOf(i)!) : '—'}</span>
                           </div>
                           <div className="mt-0.5 text-[var(--color-text)]">End {i.dates.status === 'resolved' ? fmtDate(i.dates.end) : <em className="text-[var(--color-muted)]">Awaiting MRD</em>}</div>
@@ -1145,10 +1255,12 @@ function MyWorkPageInner() {
             )}
           </>}
           </Card></ExportSection>
-          {/* Insights: stacked bars by the chosen dimension (bottom of the page) */}
-          <ExportSection id="mw-ins-chart" label="Overview – insights chart"><Card className="mb-3">
+          </>) },
+          // Insights (at the bottom by default): stacked bars by the chosen dimension
+          { id: 'insights', label: 'Insights', node: (
+          <ExportSection id="mw-ins-chart" label="Overview – insights"><Card>
             <div className={`flex items-center gap-3 ${chartClosed ? '' : 'mb-3'}`}>
-              <h3 className="flex-none whitespace-nowrap text-[12px] font-semibold text-[var(--color-text)]">Insights by {groupDimLabel}</h3>
+              <h3 className="flex-none whitespace-nowrap text-[12px] font-semibold text-[var(--color-text)]">Insights <span className="font-normal text-[var(--color-muted)]">· by {groupDimLabel}</span></h3>
               {!chartClosed && (
               <select value={groupDim} onChange={(e) => { setGroupDim(e.target.value as any); setSelectedGroup(null) }} className={`${filterCls} ml-auto w-auto max-w-[180px]`}>
                 <option value="model">By Model</option>
@@ -1157,7 +1269,7 @@ function MyWorkPageInner() {
                 <option value="milestone">By Trial status</option>
               </select>
               )}
-              <span className={chartClosed ? 'ml-auto' : ''}><CollapseButton collapsed={chartClosed} onToggle={toggleChart} label="chart" /></span>
+              <span className={chartClosed ? 'ml-auto' : ''}><CollapseButton collapsed={chartClosed} onToggle={toggleChart} label="Insights" /></span>
             </div>
             {chartClosed ? null : groups.length === 0 ? (
               <p className="py-10 text-center text-sm text-[var(--color-muted)]">No parts match the current filters.</p>
@@ -1184,9 +1296,10 @@ function MyWorkPageInner() {
                 </ResponsiveContainer>
               </div>
             )}
-            {!chartClosed && <p className="mt-1 text-[10px] text-[var(--color-muted)]">Click a segment to open those parts below. {groupDimLabel}-wise · Upcoming → Completed → Delayed → NG.</p>}
+            {!chartClosed && <p className="mt-1 text-[10px] text-[var(--color-muted)]">Click a segment to filter the parts list. {groupDimLabel}-wise · Upcoming → Completed → Delayed → NG.</p>}
           </Card></ExportSection>
-        </>
+          ) },
+        ]} />
       )}
 
       {/* Insights bulk fill: the shared fields of the ticked rows, written to each row's own activity entry. */}

@@ -1,3 +1,5 @@
+import { followsMainPart } from '../../engine'
+import { TrialName, trialLabelOf } from '../trialLabel'
 import { Icon as FbIcon } from '../../components/Icon'
 import { usePicViewMatch, PicViewSelect, PicViewProvider } from './picView'
 import { PART_ATTR_FIELDS } from '../partAttrFilters'
@@ -103,7 +105,7 @@ function MyWorkGridPageInner() {
       activityId,
       DEMO_TODAY
     )
-      .filter((i) => partInScope(i.part, role) && inView(i.part))
+      .filter((i) => partInScope(i.part, role) && inView(i.part) && !followsMainPart(i)) // bundled parts: on the main part
       // Release gate: the vendor works only on parts it has acknowledged after the PIC released them.
       .filter((i) => role !== 'Vendor' || isWorkableByVendor(i.part.partNo, partReleases, partAcks))
       .filter((i) => (validating ? isWaitingForRole(i, role) : true))
@@ -149,7 +151,7 @@ function MyWorkGridPageInner() {
   if (gate || !activity) {
     return (
       <div>
-        <PageHeader title="Entry grid" section="My Work" description="Update many parts of one activity in a single table." />
+        <PageHeader title="Entry grid" section="Workspace" description="Update many parts of one activity in a single table." />
         <Card>
           <p className="py-6 text-center text-sm text-[var(--color-muted)]">{gate}</p>
         </Card>
@@ -214,14 +216,14 @@ function MyWorkGridPageInner() {
     setExcelBusy(true)
     try {
       const blob = await downloadFillTemplate({
-        title: `${activity!.name} · ${milestoneId} ${validating ? 'validation' : 'entry'} grid · ${role}`,
+        title: `${activity!.name} · ${trialLabelOf(milestoneId)} ${validating ? 'validation' : 'entry'} grid · ${role}`,
         note: 'One row per part. Fill your own fields; other columns are for reference.',
         meta: excelMeta,
         columns: excelColumns,
         rows: shown.map(toFillRow)
       })
       downloadBlob(blob, `${[activityId, milestoneId, role, mode, 'template'].join('_')}.xlsx`)
-      logAudit({ persona: role, actorName: actorLabel(role), action: 'Excel template downloaded', activityId, detail: `${activity!.name} (${milestoneId}), ${shown.length} part row${shown.length !== 1 ? 's' : ''}` })
+      logAudit({ persona: role, actorName: actorLabel(role), action: 'Excel template downloaded', activityId, detail: `${activity!.name} (${trialLabelOf(milestoneId)}), ${shown.length} part row${shown.length !== 1 ? 's' : ''}` })
     } finally {
       setExcelBusy(false)
     }
@@ -425,8 +427,8 @@ function MyWorkGridPageInner() {
     <div>
       <PageHeader
         title={activity.name}
-        section="My Work"
-        crumb={`${milestoneId} ${validating ? 'validation' : 'entry'} grid`}
+        section="Workspace"
+        crumb={`${trialLabelOf(milestoneId)} ${validating ? 'validation' : 'entry'} grid`}
         description={
           validating
             ? 'Vendor submissions waiting for you, one row per part. Vendor values are read-only; fill your own fields, then approve the rows that are complete. The same rules as the part form apply.'
@@ -439,7 +441,7 @@ function MyWorkGridPageInner() {
             to="/mywork"
             className="inline-flex items-center rounded-[10px] border border-[var(--color-border)] bg-white px-3 py-1.5 text-[10.5px] font-semibold text-[var(--color-text)] hover:bg-[#fafafa]"
           >
-            ← My Work
+            ← Workspace
           </Link>
           </>
         }
@@ -451,7 +453,7 @@ function MyWorkGridPageInner() {
       {/* Summary + filters */}
       <div className="epmp-card mb-3 flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3 text-[10.5px] text-[var(--color-muted)]">
         <span>
-          <strong className="text-[var(--color-text)]">{milestoneId}</strong> · {shown.length} part{shown.length !== 1 ? 's' : ''}
+          <strong className="text-[var(--color-text)]"><TrialName id={milestoneId} /></strong> · {shown.length} part{shown.length !== 1 ? 's' : ''}
         </span>
         <span>{openShown.length} open</span>
         {sentBackTotal > 0 && <span className="font-medium text-[var(--color-ryg-red)]">{sentBackTotal} sent back</span>}

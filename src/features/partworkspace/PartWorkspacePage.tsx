@@ -1,3 +1,4 @@
+import { isLiveActivity } from '../../domain'
 import { Icon as FbIcon } from '../../components/Icon'
 import { useMemo, useState, useEffect, useRef } from 'react'
 import { useSearchParams, Link } from 'react-router-dom'
@@ -116,7 +117,7 @@ export function PartWorkspacePage() {
     const out: ActivitySection[] = []
     for (const row of templateRows) {
       if (row.section !== part.section) continue
-      const activity = activities.find((a) => a.id === row.activityId && a.published !== false)
+      const activity = activities.find((a) => a.id === row.activityId && isLiveActivity(a))
       if (!activity) continue
       if (activity.scope === 'NewPart' && part.type !== 'NewPart') continue
       if (activity.scope === 'ECN' && part.type !== 'ECN') continue
@@ -131,8 +132,8 @@ export function PartWorkspacePage() {
       if (upcomingOnly && !isUpcoming(resolveTrackedDates(row, model, entry, activity, part))) continue
       out.push({ row, activity, entry })
     }
-    // Order by milestone then activity id for a stable PP → MPP → Pilot flow.
-    const order = ['PP', 'MPP', 'Pilot', 'SOP']
+    // Order by milestone then activity id for a stable PP → MPP → SOP flow.
+    const order = ['PP', 'MPP', 'SOP']
     return out.sort(
       (a, b) =>
         (order.indexOf(a.row.milestoneId) + 1 || 99) - (order.indexOf(b.row.milestoneId) + 1 || 99) ||
@@ -142,8 +143,8 @@ export function PartWorkspacePage() {
 
   const model = useMemo(() => modelRecords.find((m) => m.name === part?.model), [modelRecords, part])
 
-  // Trials (milestones) present among this part's activities, in PP → MPP → Pilot → SOP order.
-  const MS_ORDER = ['PP', 'MPP', 'Pilot', 'SOP']
+  // Trials (milestones) present among this part's activities, in PP → MPP → SOP order.
+  const MS_ORDER = ['PP', 'MPP', 'SOP']
   const trialOptions = useMemo(() => {
     const present = Array.from(new Set(sections.map((s) => s.row.milestoneId)))
     return present.sort((a, b) => (MS_ORDER.indexOf(a) + 1 || 99) - (MS_ORDER.indexOf(b) + 1 || 99) || a.localeCompare(b))

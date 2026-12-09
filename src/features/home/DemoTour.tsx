@@ -27,7 +27,7 @@ const TOUR_STEPS: TourStep[] = [
     id: 'persona-mc',
     title: 'Step 1 — Division Model Coordinator enters MRDs',
     body:
-      'Each model has up to nine milestone MRDs. PP, MPP, Pilot and SOP are mandatory; Jig, Kani, Weld, Engine and Assembly can stay blank, and any activity tied to a blank milestone shows "Awaiting MRD" with no RYG until the date is entered. The Baleno MRDs are close to or past the demo date, so some of its NP1 items show Red.',
+      'Each model has up to nine milestone MRDs. PP, MPP and SOP are mandatory; Jig, Kani, Weld, Engine and Assembly can stay blank, and any activity tied to a blank milestone shows "Awaiting MRD" with no RYG until the date is entered. The Baleno MRDs are close to or past the demo date, so some of its NP1 items show Red.',
     persona: 'ModelCoordinator',
     navigateTo: '/models',
     highlight: '[data-tour="nav-models"]',
@@ -74,7 +74,6 @@ const TOUR_STEPS: TourStep[] = [
       'A section template applies an activity to every part, but only the PIC knows which parts it does not fit. Where the Admin has allowed it for an activity, the PIC ticks those parts here (or selects rows in the activity\'s Workspace) with an optional reason. Those parts become their own "Not applicable" group, leave the completion % and RYG, and the change is logged with the PIC\'s name. PIC, SIC and Admin can reverse it.',
     persona: 'PIC',
     navigateTo: '/applicability',
-    highlight: '[data-tour="nav-applicability"]',
   },
   {
     id: 'persona-vendor',
@@ -87,9 +86,9 @@ const TOUR_STEPS: TourStep[] = [
   },
   {
     id: 'vendor-mywork',
-    title: 'Step 8 — Vendor: My Work',
+    title: 'Step 8 — Vendor: Workspace',
     body:
-      'My Work lists everything waiting for the Vendor, grouped by activity and milestone across sections, with items sent back by the PIC first. Each group shows its date range and a count per state. "Open entry grid" opens all of that activity\'s parts in one table.',
+      'Workspace → My Parts shows everything waiting for the Vendor, grouped by activity and milestone across sections, with items sent back by the PIC first. Each group shows its date range and a count per state. "Open entry grid" opens all of that activity\'s parts in one table.',
     persona: 'Vendor',
     navigateTo: '/mywork',
     highlight: '[data-tour="nav-mywork"]',
@@ -134,7 +133,7 @@ const TOUR_STEPS: TourStep[] = [
     id: 'sic-dpm-validate',
     title: 'Step 13 — SIC and DPM: validate only',
     body:
-      'The SIC and DPM also get My Work, but only a "To validate" list and the validation grid: no entry tabs and no AI import. They can approve or send back many rows at once, and they cannot approve a row whose required PIC fields are still empty.',
+      'The SIC and DPM also get the Workspace, but only a "To validate" list and the validation grid: no entry tabs and no AI import. They can approve or send back many rows at once, and they cannot approve a row whose required PIC fields are still empty.',
     persona: 'DPM',
     navigateTo: '/mywork',
     highlight: '[data-tour="nav-mywork"]',

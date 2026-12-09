@@ -18,8 +18,6 @@ export interface Project {
   /** Free text. Not required to be unique; `no` is the identity. */
   name: string
   archetypeId: string
-  /** The archetype version the project started on (absent = 1). Later archetype edits do not change it. */
-  archetypeVersion?: number
   master: ProjectMaster
   /** The project's model (ModelRecord.name, canonical casing): exactly one for Vehicle, empty for NonVehicle. */
   modelNames: string[]
@@ -103,7 +101,8 @@ export function projectOfModel(modelName: string, projects: Project[]): Project 
 export function gateParts(parts: PartRecord[], projects: Project[]): PartRecord[] {
   const active = activeModelNames(projects)
   if (active.size === 0) return []
-  return parts.filter((p) => active.has(p.model))
+  // Parts deleted in SAP / ENOVIA are off the work screens until reactivated (their data is kept).
+  return parts.filter((p) => active.has(p.model) && !p.sourceDeleted)
 }
 
 /** A project's parts (by its models), excluding superseded parts. */
@@ -149,7 +148,6 @@ export function validateInitiation(input: InitiateProjectInput, ctx: InitiationC
   const arc = ctx.archetypes.find((a) => a.id === input.archetypeId)
   if (!arc) errors.archetypeId = 'Select a project archetype.'
   else if (!arc.active) errors.archetypeId = 'This archetype is inactive.'
-  else if (arc.status === 'Draft') errors.archetypeId = 'This archetype has not been submitted yet.'
 
   if (input.master !== 'Vehicle' && input.master !== 'NonVehicle') errors.master = 'Select a project master.'
 

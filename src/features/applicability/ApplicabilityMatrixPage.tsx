@@ -1,3 +1,4 @@
+import { isLiveActivity } from '../../domain'
 import { useMemo, useState } from 'react'
 import { PartAttrSelects, hasAttrValues, matchAttrValues } from '../partAttrFilters'
 import type { PartAttrValues } from '../partAttrFilters'
@@ -8,6 +9,7 @@ import type { ActivityDefinition, PartRecord, TemplateRow } from '../../domain'
 import { canMarkNotApplicable, canReverseNotApplicable, partInScope, rowInScope } from '../scope'
 import { DownloadMenu } from '../export/DownloadMenu'
 import { ExportSection } from '../export/ExportSection'
+import { SearchSelect } from '../../components/SearchSelect'
 
 const inputCls =
   'h-9 rounded-lg border border-[var(--color-border)] bg-[#f9fafb] px-3 text-[10.5px] text-[#344054] placeholder-[var(--color-muted)]'
@@ -59,7 +61,7 @@ export function ApplicabilityMatrixPage() {
     for (const row of templateRows) {
       if (!rowInScope(row, currentPersona)) continue
       const activity = activities.find((a) => a.id === row.activityId)
-      if (!activity || activity.published === false || !activity.allowNotApplicable) continue
+      if (!activity || !isLiveActivity(activity) || !activity.allowNotApplicable) continue
       cols.push({ row, activity, milestoneLabel: milestones.find((m) => m.id === row.milestoneId)?.label ?? row.milestoneId })
     }
     return cols.sort(
@@ -171,14 +173,8 @@ export function ApplicabilityMatrixPage() {
           onChange={(e) => setSearch(e.target.value)}
           className={`${inputCls} w-56 max-w-full`}
         />
-        <select aria-label="Model" value={modelFilter} onChange={(e) => setModelFilter(e.target.value)} className={inputCls}>
-          <option value="All">All models</option>
-          {models.map((m) => <option key={m} value={m}>{m}</option>)}
-        </select>
-        <select aria-label="Vendor" value={vendorFilter} onChange={(e) => setVendorFilter(e.target.value)} className={inputCls}>
-          <option value="All">All vendors</option>
-          {vendors.map((v) => <option key={v} value={v}>{v}</option>)}
-        </select>
+        <SearchSelect ariaLabel="Model" value={modelFilter} onChange={setModelFilter} allLabel="All models" options={models.map((m) => ({ value: m }))} className={inputCls} />
+        <SearchSelect ariaLabel="Vendor" value={vendorFilter} onChange={setVendorFilter} allLabel="All vendors" options={vendors.map((v) => ({ value: v }))} className={inputCls} />
         <select aria-label="Milestone" value={milestoneFilter} onChange={(e) => setMilestoneFilter(e.target.value)} className={inputCls}>
           <option value="All">All milestones</option>
           {milestones.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}

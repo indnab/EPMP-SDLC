@@ -8,14 +8,14 @@
  */
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { PageHeader, Card, Button, Modal, Tabs } from '../../components'
+import { PageHeader, Card, Button, Modal } from '../../components'
 import { Icon } from '../../components/Icon'
+import { toast } from '../../components/Toast'
 import { useQAStore } from '../../store/qaStore'
 import { usePersonaStore } from '../../store/personaStore'
-import type { AccessLevel, AccessRule, DependencyType, MilestoneDateType, ProjectArchetype, WbsChecklistItem, WbsDependency, WbsLevel, WbsObject, WbsObjectType } from '../../domain'
-import { ACCESS_LEVELS, ACCESS_PERSONAS, DEP_LABEL, DEP_TYPES, RELEASE_MANAGERS, WBS_TYPES, activityIdFor, defaultAccessRules, nextArchetypeId } from '../../domain/governance'
-import { PERSONAS } from '../../store/personaStore'
-import { isBuildable } from '../../domain'
+import type { DependencyType, MilestoneDateType, ProjectArchetype, WbsChecklistItem, WbsDependency, WbsLevel, WbsObject, WbsObjectType } from '../../domain'
+import { DEP_LABEL, DEP_TYPES, RISKSPHERE_PORTAL_URL, WBS_TYPES, activityIdFor, hasChecklist, nextArchetypeId } from '../../domain/governance'
+import { isBuildable, wbsDependencies } from '../../domain'
 import { WBS_LEVELS, WBS_LEVEL_LABEL, allowedLevels, dateOptions, reparent, subtreeIds, wbsTree } from '../../domain/wbsTree'
 
 const inputCls = 'h-9 w-full rounded-lg border border-[var(--color-border)] bg-[#f9fafb] px-3 text-[11.5px] text-[#344054] focus:outline-none focus:ring-2 focus:ring-[#bfdbfe] disabled:opacity-70'
@@ -51,7 +51,7 @@ const newRow = (level: WbsLevel, parentId?: string): WbsObject => ({
 export function ArchetypeDetailsPage() {
   const { id: routeId } = useParams<{ id: string }>()
   const navigate = useNavigate()
-  const { archetypes, activities, drafts, projects, saveArchetype, deleteArchetype } = useQAStore()
+  const { archetypes, activities, drafts, saveArchetype } = useQAStore()
   const { currentPersona } = usePersonaStore()
   const isAdmin = currentPersona === 'Admin'
   const isNew = routeId === 'new'
@@ -66,10 +66,6 @@ export function ArchetypeDetailsPage() {
   const [checklistFor, setChecklistFor] = useState<string | null>(null)
   const [datesFor, setDatesFor] = useState<string | null>(null)
   const [touched, setTouched] = useState(false)
-  const [tab, setTab] = useState<'details' | 'access'>('details')
-  const [confirmDelete, setConfirmDelete] = useState(false)
-  const [deleteError, setDeleteError] = useState('')
-  const [notice, setNotice] = useState('')
 
   const tree = wbsTree(arc.wbs)
   const codeOf = new Map(tree.map((n) => [n.obj.id, n.code]))
@@ -98,7 +94,7 @@ export function ArchetypeDetailsPage() {
       const gone = subtreeIds(a.wbs, oid)
       return {
         ...a,
-        wbs: reparent(a.wbs.filter((o) => !gone.has(o.id)).map((o) => (o.dependency && gone.has(o.dependency.onObjectId) ? { ...o, dependency: undefined } : o))),
+        wbs: reparent(a.wbs.filter((o) => !gone.has(o.id)).map((o) => (wbsDependencies(o).some((d) => gone.has(d.onObjectId)) ? { ...o, dependency: undefined, dependencies: wbsDependencies(o).filter((d) => !gone.has(d.onObjectId)) } : o))),
       }
     })
 
@@ -122,53 +118,33 @@ export function ArchetypeDetailsPage() {
   }
 
   /** Validate and save the archetype (buildable rows are synced into activities). Returns false if something is missing. */
-  const persist = (submit = false): boolean => {
+  const persist = (): boolean => {
     setTouched(true)
-    if (invalid) return false
+    if (invalid) {
+      // Say what is missing and bring it into view (the archetype is saved before anything else happens).
+      const what = errors.name ? 'the archetype name' : errors.description ? 'the archetype description' : errors.objects ? 'at least one named milestone' : 'a name for every row that has rows under it'
+      toast(`Can't save the archetype yet: enter ${what}.`)
+      const target = errors.name || errors.description ? 'arc-details' : 'arc-wbs-errors'
+      setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 50)
+      return false
+    }
     // Blank rows are dropped; a dependency must point at a kept row.
     const keep = new Set(named.map((o) => o.id))
-    const rules = (arc.accessRules ?? []).filter((r) => keep.has(r.objectId))
     saveArchetype({
       ...arc,
-      accessRules: rules,
       name: arc.name.trim(),
       description: arc.description.trim(),
       wbs: tree.map((n) => n.obj).filter((o) => keep.has(o.id)).map((o) => ({
         ...o,
         name: o.name.trim(),
-        dependency: o.dependency && keep.has(o.dependency.onObjectId) ? o.dependency : undefined,
+        dependency: undefined,
+        dependencies: wbsDependencies(o).filter((d) => keep.has(d.onObjectId)),
         ...(o.level === 'Milestone' ? { dateTypes: (o.dateTypes ?? []).filter((t) => t.label.trim()).map((t) => ({ ...t, label: t.label.trim() })) } : {}),
       })),
-    }, { submit })
+    })
     return true
   }
-  // Access must be defined (Access Management tab) before an archetype can be submitted.
-  const accessMissing = !(arc.accessRules && arc.accessRules.length > 0)
-  const submit = () => {
-    if (accessMissing) { setTab('access'); setTouched(true); return }
-    if (persist(true)) navigate('/governance')
-  }
-  const save = () => { if (persist(false)) { setNotice(isSubmitted ? 'Saved. Projects created from now on use this version.' : 'Draft saved.'); setTimeout(() => setNotice(''), 4000) } }
-  const next = () => { if (persist(false)) { openAccess() } }
-  const openAccess = () => {
-    setArc((a) => {
-      const ids = a.wbs.filter((o) => o.name.trim()).map((o) => o.id)
-      const have = new Set((a.accessRules ?? []).map((r) => r.objectId))
-      const missing = ids.filter((id) => !have.has(id))
-      return missing.length ? { ...a, accessRules: [...(a.accessRules ?? []), ...defaultAccessRules(missing)] } : a
-    })
-    setTab('access')
-  }
-  const setAccess = (objectId: string, persona: AccessRule['persona'], level: AccessLevel) =>
-    setArc((a) => ({ ...a, accessRules: (a.accessRules ?? []).map((r) => (r.objectId === objectId && r.persona === persona ? { ...r, level } : r)) }))
-  const saved = archetypes.find((a) => a.id === arc.id)
-  const isSubmitted = !!saved && saved.status !== 'Draft'
-  const usedBy = projects.filter((p) => p.archetypeId === arc.id).length
-  const doDelete = () => {
-    const r = deleteArchetype(arc.id)
-    if (r.ok) navigate('/governance')
-    else setDeleteError(r.reason)
-  }
+  const submit = () => { if (persist()) navigate('/governance') }
   /** "Build activity": save the archetype, then open this row's activity in the Activity Builder (returns here). */
   const build = (o: WbsObject) => {
     if (!o.name.trim()) { setTouched(true); return }
@@ -193,31 +169,16 @@ export function ArchetypeDetailsPage() {
     <div className="pb-24">
       <PageHeader title={isNew ? 'Add Archetype' : 'Archetype Details'} section="Governance › Archetypes" />
 
-      <Tabs className="mb-4" activeId={tab} onChange={(id) => (id === 'access' ? openAccess() : setTab('details'))}
-        items={[{ id: 'details', label: 'Archetype Details' }, { id: 'access', label: 'Access Management' }]} />
-
-      {tab === 'access' && <AccessCard arc={arc} tree={tree} isAdmin={isAdmin} touched={touched && accessMissing} onChange={setAccess} />}
-
-      {tab === 'details' && (<>
       <Card className="mb-4">
         <div className="mb-1 flex items-center justify-between">
-          <h2 className="m-0 text-[14px] font-semibold text-[#101828]">Archetype Details</h2>
-          <span className="flex items-center gap-2">
-            <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${isSubmitted ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>{isSubmitted ? 'Submitted' : 'Draft'}</span>
-            {isSubmitted && <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">v{saved?.version ?? 1}</span>}
-            <span className="font-mono text-[10.5px] text-[var(--color-muted)]">{arc.id}</span>
-          </span>
+          <h2 id="arc-details" className="m-0 text-[14px] font-semibold text-[#101828]">Archetype Details</h2>
+          <span className="font-mono text-[10.5px] text-[var(--color-muted)]">{arc.id}</span>
         </div>
-        {isSubmitted && isAdmin && <p className="mb-1 text-[10.5px] text-[var(--color-muted)]">Changes apply to projects created from now on{usedBy ? `; the ${usedBy} existing project${usedBy === 1 ? '' : 's'} keep the structure they started with` : ''}.</p>}
         {!isAdmin && <p className="mb-3 text-[10.5px] text-[var(--color-muted)]">Read-only · only Admin can edit archetypes.</p>}
-        <label className="mt-3 flex items-center gap-2 text-[11.5px] text-[#344054]">
-          <input type="checkbox" checked={!!arc.sdlc} disabled={!isAdmin} onChange={(e) => setArc({ ...arc, sdlc: e.target.checked })} />
-          SDLC archetype (approving a project of this type triggers JIRA workspace creation)
-        </label>
         <div className="mt-3 grid grid-cols-1 gap-4 md:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-[10.5px] font-medium text-[#344054]">Project Archetype Name <span className="text-red-500">*</span></span>
-            <input value={arc.name} disabled={!isAdmin || !!saved} title={saved ? 'The name cannot be changed once the archetype is created' : undefined} onChange={(e) => setArc({ ...arc, name: e.target.value })} className={inputCls} placeholder="e.g. Vehicle Development – QA" />
+            <input value={arc.name} disabled={!isAdmin} onChange={(e) => setArc({ ...arc, name: e.target.value })} className={inputCls} placeholder="e.g. Vehicle Development – QA" />
             {touched && errors.name && <span className="mt-1 block text-[10.5px] text-red-600">Enter a name.</span>}
           </label>
           <label className="block">
@@ -295,12 +256,16 @@ export function ArchetypeDetailsPage() {
                       )}
                     </td>
                     <td className="px-3 py-1.5">
-                      {o.dependency ? (
-                        <button type="button" onClick={() => setDepFor(o.id)}
-                          className="inline-flex max-w-[260px] items-center gap-1.5 rounded-full bg-[#eef4ff] px-2.5 py-1 text-left text-[10px] font-medium text-primary hover:brightness-95"
-                          title={`${DEP_LABEL[o.dependency.type]} on “${nameOf(o.dependency.onObjectId)}”, lag ${o.dependency.lagDays} day(s)`}>
-                          <span className="whitespace-nowrap">{DEP_LABEL[o.dependency.type]}</span>
-                          <span className="truncate font-normal text-[#344054]">· {codeOf.get(o.dependency.onObjectId)} {nameOf(o.dependency.onObjectId)}{o.dependency.lagDays ? ` +${o.dependency.lagDays}d` : ''}</span>
+                      {wbsDependencies(o).length > 0 ? (
+                        <button type="button" onClick={() => setDepFor(o.id)} data-testid="dep-chips"
+                          className="flex max-w-[300px] flex-col items-start gap-1 text-left hover:brightness-95"
+                          title={wbsDependencies(o).map((d) => `${DEP_LABEL[d.type]} on “${nameOf(d.onObjectId)}”, lag ${d.lagDays} day(s)`).join('\n')}>
+                          {wbsDependencies(o).map((d) => (
+                            <span key={d.onObjectId} className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-[#eef4ff] px-2.5 py-1 text-[10px] font-medium text-primary">
+                              <span className="whitespace-nowrap">{DEP_LABEL[d.type]}</span>
+                              <span className="truncate font-normal text-[#344054]">· {codeOf.get(d.onObjectId)} {nameOf(d.onObjectId)}{d.lagDays ? ` +${d.lagDays}d` : ''}</span>
+                            </span>
+                          ))}
                         </button>
                       ) : isAdmin ? (
                         <button type="button" onClick={() => setDepFor(o.id)} aria-label={`Set dependency for ${code}`}
@@ -321,21 +286,9 @@ export function ArchetypeDetailsPage() {
                             Planned dates ({nDates})
                           </button>
                         </span>
-                      ) : o.type === 'QA' ? (
-                        <span className="flex flex-wrap items-center justify-end gap-2">
-                          {o.qaOwnershipReleaseManager && <span className="whitespace-nowrap rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-medium text-violet-800">Release Manager owns</span>}
-                          <button type="button" onClick={() => setChecklistFor(o.id)}
-                            className="whitespace-nowrap rounded-full border border-[var(--color-primary)] px-2.5 py-1 text-[10px] font-semibold text-[var(--color-primary)] hover:bg-[var(--color-secondary)]">
-                            {o.checklist?.length ? `QA Checklist (${o.checklist.length})` : 'Add QA Checklist'}
-                          </button>
-                        </span>
                       ) : isBuildable(o) ? (
                         <span className="flex flex-wrap items-center justify-end gap-2">
                           <span className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium ${STATE_CLS[state]}`}>{state}</span>
-                          <button type="button" onClick={() => setChecklistFor(o.id)}
-                            className="whitespace-nowrap rounded-full border border-[var(--color-primary)] px-2.5 py-1 text-[10px] font-semibold text-[var(--color-primary)] hover:bg-[var(--color-secondary)]">
-                            {o.checklist?.length ? `Checklist (${o.checklist.length})` : 'Select Checklist'}
-                          </button>
                           {isAdmin && (
                             <Button variant={state === 'Published' ? 'secondary' : 'primary'} size="sm" className="whitespace-nowrap"
                               disabled={!o.name.trim()}
@@ -345,10 +298,37 @@ export function ArchetypeDetailsPage() {
                             </Button>
                           )}
                         </span>
+                      ) : o.level === 'Activity' && hasChecklist(o.type) ? (
+                        // QA and EA Review rows: the checklist.
+                        <span className="flex justify-end">
+                          <button type="button" onClick={() => setChecklistFor(o.id)}
+                            className="whitespace-nowrap rounded-full border border-[var(--color-primary)] px-2.5 py-1 text-[10px] font-semibold text-[var(--color-primary)] hover:bg-[var(--color-secondary)]">
+                            {o.checklist?.length ? `Checklist (${o.checklist.length})` : 'Select Checklist'}
+                          </button>
+                        </span>
+                      ) : o.level === 'Activity' && o.type === 'RiskSphere' ? (
+                        <span className="flex justify-end">
+                          <a href={RISKSPHERE_PORTAL_URL} target="_blank" rel="noopener noreferrer" title="Open the RiskSphere portal in a new tab"
+                            className="whitespace-nowrap rounded-full border border-[var(--color-primary)] px-2.5 py-1 text-[10px] font-semibold text-[var(--color-primary)] hover:bg-[var(--color-secondary)]">
+                            RiskSphere Portal ↗
+                          </a>
+                        </span>
+                      ) : o.level === 'Activity' && o.type === 'ImportJira' ? (
+                        <span className="flex justify-end">
+                          <Button variant="secondary" size="sm" className="whitespace-nowrap" disabled={!isAdmin}
+                            title={isAdmin ? 'Import this activity from Jira' : 'Admin only'}
+                            onClick={() => toast('Jira import is not connected in this prototype yet.')}>Import Jira</Button>
+                        </span>
+                      ) : o.level === 'Activity' && o.type === 'VCF' ? (
+                        <span className="flex justify-end">
+                          <Button variant="secondary" size="sm" className="whitespace-nowrap" disabled={!isAdmin}
+                            title={isAdmin ? 'Update this activity from VCF' : 'Admin only'}
+                            onClick={() => toast('VCF update is not connected in this prototype yet.')}>Update VCF</Button>
+                        </span>
                       ) : (
                         <span className="block text-right text-[10.5px] text-[var(--color-muted)]"
-                          title={o.level === 'Activity' ? 'Set Type to Activity Builder to build it in detail' : 'Only activities are built in the Activity Builder'}>
-                          {o.level === 'Activity' ? 'NA · set Type to Activity Builder to build' : '—'}
+                          title={o.level === 'Activity' ? 'Nothing to set up for a General row' : 'Only activities carry an action'}>
+                          {o.level === 'Activity' ? 'NA' : '—'}
                         </span>
                       )}
                     </td>
@@ -375,35 +355,17 @@ export function ArchetypeDetailsPage() {
           </div>
         )}
         {touched && (errors.objects || errors.blankParent) && (
-          <p className="border-t border-[var(--color-border)] px-4 py-2 text-[10.5px] text-red-600">
+          <p id="arc-wbs-errors" className="border-t border-[var(--color-border)] px-4 py-2 text-[10.5px] text-red-600">
             {errors.objects ? 'Add at least one named milestone.' : 'Name every row that has rows under it.'}
           </p>
         )}
       </Card>
 
-      </>)}
-
       {/* Sticky footer actions */}
-      <div className="fixed bottom-0 right-0 z-30 flex justify-end gap-3 border-t border-[var(--color-border)] bg-white/90 px-7 py-3 backdrop-blur lg:left-[var(--nav-w)] left-0">
-        {notice && <span role="status" className="mr-auto self-center text-[11px] text-emerald-700">{notice}</span>}
-        {isAdmin && saved && <Button variant="ghost" size="md" className={notice ? '' : 'mr-auto'} onClick={() => { setDeleteError(''); setConfirmDelete(true) }}>Delete archetype</Button>}
+      <div className="fixed bottom-0 right-0 z-30 flex justify-end gap-3 border-t border-[var(--color-border)] bg-white/90 px-7 py-3 backdrop-blur lg:left-[208px] xl:left-[216px] left-0">
         <Button variant="secondary" size="md" onClick={() => navigate('/governance')}>{isAdmin ? 'Cancel' : 'Back'}</Button>
-        {isAdmin && <Button variant="secondary" size="md" onClick={save} disabled={touched && invalid}>Save</Button>}
-        {isAdmin && tab === 'details' && <Button variant="secondary" size="md" onClick={next} disabled={touched && invalid}>Next</Button>}
         {isAdmin && <Button variant="primary" size="md" onClick={submit} disabled={touched && invalid}>Submit</Button>}
       </div>
-
-      {confirmDelete && (
-        <Modal open onClose={() => setConfirmDelete(false)} size="sm" title={`Delete ${arc.name || 'archetype'}?`}
-          footer={<>
-            <Button variant="secondary" size="md" onClick={() => setConfirmDelete(false)}>Cancel</Button>
-            <Button variant="primary" size="md" onClick={doDelete} disabled={usedBy > 0}>Delete</Button>
-          </>}>
-          <p className="text-[11.5px] text-[#344054]">This removes the archetype, its WBS and access rules, and retires the activities built from it. This cannot be undone.</p>
-          {usedBy > 0 && <p className="mt-2 text-[11.5px] text-red-600">{usedBy} project{usedBy === 1 ? ' uses' : 's use'} this archetype, so it cannot be deleted. Mark it inactive in the list instead.</p>}
-          {deleteError && <p className="mt-2 text-[11.5px] text-red-600">{deleteError}</p>}
-        </Modal>
-      )}
 
       {depObj && (
         <DependencyModal
@@ -411,13 +373,12 @@ export function ArchetypeDetailsPage() {
           candidates={tree.map((n) => n.obj).filter((o) => o.id !== depObj.id && o.name.trim()).map((o) => ({ ...o, name: `${codeOf.get(o.id)} · ${o.name}` }))}
           readOnly={!isAdmin}
           onClose={() => setDepFor(null)}
-          onSave={(dep) => { setObj(depObj.id, { dependency: dep }); setDepFor(null) }}
+          onSave={(deps) => { setObj(depObj.id, { dependency: undefined, dependencies: deps }); setDepFor(null) }}
         />
       )}
       {chkObj && (
         <ChecklistModal
           obj={chkObj}
-          qaType={chkObj.type === 'QA'}
           readOnly={!isAdmin}
           onClose={() => setChecklistFor(null)}
           onSave={(checklist, qaOwnershipReleaseManager) => { setObj(chkObj.id, { checklist, qaOwnershipReleaseManager }); setChecklistFor(null) }}
@@ -499,52 +460,65 @@ function DependencyModal({ obj, candidates, readOnly, onClose, onSave }: {
   candidates: WbsObject[]
   readOnly: boolean
   onClose: () => void
-  onSave: (dep: WbsDependency | undefined) => void
+  onSave: (deps: WbsDependency[]) => void
 }) {
-  const [on, setOn] = useState(obj.dependency?.onObjectId ?? '')
-  const [type, setType] = useState<DependencyType>(obj.dependency?.type ?? 'FS')
-  const [lag, setLag] = useState(obj.dependency?.lagDays ?? 0)
+  // One line per predecessor: the WBS object, the dependency type and the lag.
+  const start = wbsDependencies(obj)
+  const [deps, setDeps] = useState<WbsDependency[]>(start.length ? start : [{ onObjectId: '', type: 'FS', lagDays: 0 }])
   const clampLag = (n: number) => Math.max(0, Math.min(LAG_MAX, Math.round(n) || 0))
+  const setDep = (i: number, patch: Partial<WbsDependency>) => setDeps((xs) => xs.map((d, j) => (j === i ? { ...d, ...patch } : d)))
+  const chosen = deps.filter((d) => d.onObjectId)
+  const usedElsewhere = (i: number) => new Set(deps.filter((_, j) => j !== i).map((d) => d.onObjectId).filter(Boolean))
   return (
-    <Modal open onClose={onClose} size="sm" title="Set Dependency"
+    <Modal open onClose={onClose} size="lg" title="Set Dependencies"
       footer={readOnly ? <Button variant="secondary" size="md" onClick={onClose}>Close</Button> : (
         <>
-          {obj.dependency && <Button variant="ghost" size="md" className="mr-auto" onClick={() => onSave(undefined)}>Remove</Button>}
+          {start.length > 0 && <Button variant="ghost" size="md" className="mr-auto" onClick={() => onSave([])}>Remove all</Button>}
           <Button variant="secondary" size="md" onClick={onClose}>Cancel</Button>
-          <Button variant="primary" size="md" disabled={!on} onClick={() => onSave({ onObjectId: on, type, lagDays: clampLag(lag) })}>Set Dependency</Button>
+          <Button variant="primary" size="md" disabled={chosen.length === 0} onClick={() => onSave(chosen.map((d) => ({ ...d, lagDays: clampLag(d.lagDays) })))}>
+            {chosen.length > 1 ? `Set ${chosen.length} dependencies` : 'Set Dependency'}
+          </Button>
         </>
       )}>
-      <p className="mb-3 text-[11.5px] text-[var(--color-muted)]">For <strong className="text-[#101828]">{obj.name || 'this object'}</strong></p>
-      <label className="mb-3 block">
-        <span className="mb-1 block text-[10.5px] font-medium text-[#344054]">Choose Dependent Task <span className="text-red-500">*</span></span>
-        <select value={on} disabled={readOnly} onChange={(e) => setOn(e.target.value)} className={inputCls}>
-          <option value="">Select a WBS object…</option>
-          {candidates.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-        </select>
-      </label>
-      <label className="mb-3 block">
-        <span className="mb-1 block text-[10.5px] font-medium text-[#344054]">Choose Dependent Type <span className="text-red-500">*</span></span>
-        <select value={type} disabled={readOnly} onChange={(e) => setType(e.target.value as DependencyType)} className={inputCls}>
-          {DEP_TYPES.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
-        </select>
-      </label>
-      <div>
-        <span className="mb-1 block text-[10.5px] font-medium text-[#344054]">Lag (Days)</span>
-        <div className="inline-flex items-center rounded-lg border border-[var(--color-border)] bg-[#f9fafb]">
-          <button type="button" disabled={readOnly || lag <= 0} onClick={() => setLag((l) => clampLag(l - 1))} aria-label="Decrease lag" className="h-9 w-9 text-[15px] text-[#344054] disabled:opacity-40">−</button>
-          <input type="number" min={0} max={LAG_MAX} value={lag} disabled={readOnly} aria-label="Lag in days"
-            onChange={(e) => setLag(clampLag(Number(e.target.value)))} className="h-9 w-14 border-x border-[var(--color-border)] bg-white text-center text-[11.5px]" />
-          <button type="button" disabled={readOnly || lag >= LAG_MAX} onClick={() => setLag((l) => clampLag(l + 1))} aria-label="Increase lag" className="h-9 w-9 text-[15px] text-[#344054] disabled:opacity-40">+</button>
-        </div>
-        <span className="mt-1 block text-[10px] text-[var(--color-muted)]">Max {LAG_MAX}</span>
+      <p className="mb-3 text-[11.5px] text-[var(--color-muted)]">For <strong className="text-[#101828]">{obj.name || 'this object'}</strong>: it can depend on several WBS objects, each with its own type and lag.</p>
+      <div className="mb-1 grid grid-cols-[minmax(260px,1fr)_170px_120px_28px] gap-2 text-[10.5px] font-medium text-[#344054]">
+        <span>Dependent task <span className="text-red-500">*</span></span><span>Dependency type <span className="text-red-500">*</span></span><span>Lag (days, max {LAG_MAX})</span><span />
       </div>
+      <div className="space-y-2" data-testid="dep-rows">
+        {deps.map((d, i) => {
+          const used = usedElsewhere(i)
+          return (
+            <div key={i} className="grid grid-cols-[minmax(260px,1fr)_170px_120px_28px] items-center gap-2">
+              <select value={d.onObjectId} disabled={readOnly} onChange={(e) => setDep(i, { onObjectId: e.target.value })} className={inputCls} aria-label={`Dependent task ${i + 1}`}>
+                <option value="">Select a WBS object…</option>
+                {candidates.map((c) => <option key={c.id} value={c.id} disabled={used.has(c.id)}>{c.name}</option>)}
+              </select>
+              <select value={d.type} disabled={readOnly} onChange={(e) => setDep(i, { type: e.target.value as DependencyType })} className={inputCls} aria-label={`Dependency type ${i + 1}`}>
+                {DEP_TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select>
+              <div className="inline-flex items-center rounded-lg border border-[var(--color-border)] bg-[#f9fafb]">
+                <button type="button" disabled={readOnly || d.lagDays <= 0} onClick={() => setDep(i, { lagDays: clampLag(d.lagDays - 1) })} aria-label="Decrease lag" className="h-9 w-8 text-[15px] text-[#344054] disabled:opacity-40">−</button>
+                <input type="number" min={0} max={LAG_MAX} value={d.lagDays} disabled={readOnly} aria-label={`Lag in days ${i + 1}`}
+                  onChange={(e) => setDep(i, { lagDays: clampLag(Number(e.target.value)) })} className="h-9 w-12 border-x border-[var(--color-border)] bg-white text-center text-[11.5px]" />
+                <button type="button" disabled={readOnly || d.lagDays >= LAG_MAX} onClick={() => setDep(i, { lagDays: clampLag(d.lagDays + 1) })} aria-label="Increase lag" className="h-9 w-8 text-[15px] text-[#344054] disabled:opacity-40">+</button>
+              </div>
+              {!readOnly ? (
+                <button type="button" onClick={() => setDeps((xs) => (xs.length > 1 ? xs.filter((_, j) => j !== i) : [{ onObjectId: '', type: 'FS', lagDays: 0 }]))} aria-label={`Remove dependency ${i + 1}`}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--color-muted)] hover:bg-red-50 hover:text-red-600">✕</button>
+              ) : <span />}
+            </div>
+          )
+        })}
+      </div>
+      {!readOnly && deps.length < candidates.length && (
+        <button type="button" onClick={() => setDeps((xs) => [...xs, { onObjectId: '', type: 'FS', lagDays: 0 }])} data-testid="dep-add"
+          className="mt-3 text-[11px] font-semibold text-[var(--color-accent)] hover:underline">+ Add another dependency</button>
+      )}
     </Modal>
   )
 }
-
-function ChecklistModal({ obj, qaType, readOnly, onClose, onSave }: {
+function ChecklistModal({ obj, readOnly, onClose, onSave }: {
   obj: WbsObject
-  qaType?: boolean
   readOnly: boolean
   onClose: () => void
   onSave: (checklist: WbsChecklistItem[], qaOwnershipReleaseManager: boolean) => void
@@ -554,7 +528,7 @@ function ChecklistModal({ obj, qaType, readOnly, onClose, onSave }: {
   const setItem = (id: string, patch: Partial<WbsChecklistItem>) => setItems((xs) => xs.map((x) => (x.id === id ? { ...x, ...patch } : x)))
   const filled = items.filter((x) => x.label.trim())
   return (
-    <Modal open onClose={onClose} size="md" title={`${qaType ? 'QA Checklist' : 'Checklist'} · ${obj.name || 'Activity'}`}
+    <Modal open onClose={onClose} size="md" title={`Checklist · ${obj.name || 'Activity'}`}
       footer={readOnly ? <Button variant="secondary" size="md" onClick={onClose}>Close</Button> : (
         <>
           <Button variant="secondary" size="md" onClick={onClose}>Cancel</Button>
@@ -596,62 +570,7 @@ function ChecklistModal({ obj, qaType, readOnly, onClose, onSave }: {
         <input type="checkbox" checked={owner} disabled={readOnly} onChange={(e) => setOwner(e.target.checked)} />
         QA Ownership to be with Release Manager
       </label>
-      <p className="mt-1 text-[10.5px] text-[var(--color-muted)]">
-        {owner ? <>Owners of this QA item can only be Release Managers: {RELEASE_MANAGERS.join(', ')}.</> : 'Otherwise the owner is any member allocated to the project.'}
-      </p>
-      <p className="mt-2 text-[10.5px] text-[var(--color-muted)]">{qaType ? 'Projects of this archetype get this checklist on the QA item. The owner answers it in Project Execution; Pass or Fail follows once the Project Manager marks it ready.' : 'Each item becomes a Yes/No field on this activity (required if Mandatory). You can refine them in the Activity Builder.'}</p>
+      <p className="mt-2 text-[10.5px] text-[var(--color-muted)]">Each item becomes a Yes/No field on this activity (required if Mandatory). You can refine them in the Activity Builder.</p>
     </Modal>
-  )
-}
-
-/** Access Management: what each persona can do with each WBS object. Defined after the objects are created. */
-function AccessCard({ arc, tree, isAdmin, touched, onChange }: {
-  arc: ProjectArchetype
-  tree: { obj: WbsObject; code: string; depth: number }[]
-  isAdmin: boolean
-  touched: boolean
-  onChange: (objectId: string, persona: AccessRule['persona'], level: AccessLevel) => void
-}) {
-  const rows = tree.filter((n) => n.obj.name.trim())
-  const levelOf = (oid: string, persona: string): AccessLevel => (arc.accessRules ?? []).find((r) => r.objectId === oid && r.persona === persona)?.level ?? 'None'
-  return (
-    <Card flush className="!overflow-visible">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-4 py-3">
-        <h3 className="m-0 text-[12px] font-semibold text-[#101828]">Access Management</h3>
-        <span className="ml-auto text-[10.5px] text-[var(--color-muted)]">Access is set per WBS object, for each role. Roles come from the role master.</span>
-      </div>
-      {rows.length === 0 ? (
-        <p className="px-4 py-10 text-center text-[var(--color-muted)]">Define WBS objects on the Archetype Details tab first.</p>
-      ) : (
-        <div className="table-scroll" style={{ maxHeight: 'calc(100vh - 380px)' }}>
-          <table className="w-full text-[11.5px]">
-            <thead>
-              <tr className="border-b border-[var(--color-border)] bg-[#dce8fb] text-left text-[10.5px] font-medium text-[#344054]">
-                <th className="w-24 px-3 py-2.5">No.</th>
-                <th className="min-w-[240px] px-3 py-2.5">WBS Object</th>
-                {ACCESS_PERSONAS.map((p) => <th key={p} className="min-w-[120px] px-3 py-2.5">{PERSONAS.find((x) => x.id === p)?.label ?? p}</th>)}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map(({ obj, code, depth }) => (
-                <tr key={obj.id} className={`border-b border-[var(--color-border)] last:border-0 ${obj.level === 'Milestone' ? 'bg-[#f8faff]' : ''}`}>
-                  <td className="px-3 py-1.5 font-mono text-[10.5px] text-[#344054]">{code}</td>
-                  <td className="px-3 py-1.5"><span style={{ paddingLeft: depth * 16 }} className={obj.level === 'Milestone' ? 'font-semibold' : ''}>{obj.name}</span></td>
-                  {ACCESS_PERSONAS.map((p) => (
-                    <td key={p} className="px-3 py-1.5">
-                      <select value={levelOf(obj.id, p)} disabled={!isAdmin} aria-label={`${code} access for ${p}`}
-                        onChange={(e) => onChange(obj.id, p, e.target.value as AccessLevel)} className={cellInput}>
-                        {ACCESS_LEVELS.map((l) => <option key={l.id} value={l.id}>{l.label}</option>)}
-                      </select>
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {touched && <p className="border-t border-[var(--color-border)] px-4 py-2 text-[10.5px] text-red-600">Define access for the objects, then Submit.</p>}
-    </Card>
   )
 }

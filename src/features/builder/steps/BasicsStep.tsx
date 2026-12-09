@@ -77,7 +77,7 @@ export function BasicsStep({ draft, onChange }: BasicsStepProps) {
           readOnly={!!arc}
           className={`${inputCls(nameError && !draft.name.trim())} ${arc ? 'bg-[var(--color-surface)] text-[var(--color-muted)]' : ''}`}
         />
-        {arc && <p className="mt-1 text-xs text-[var(--color-muted)]">Comes from the archetype’s WBS object — rename it there.</p>}
+        {arc && <p className="mt-1 text-xs text-[var(--color-muted)]">Comes from the archetype’s WBS object — rename it in Governance → Activity Library (or in the WBS).</p>}
         {nameError && <p className="text-xs text-destructive mt-1">Name is required</p>}
       </div>
 
@@ -133,6 +133,24 @@ export function BasicsStep({ draft, onChange }: BasicsStepProps) {
         </label>
       </div>
 
+      <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">
+        <span className="block text-sm font-medium text-[var(--color-text)]">Planned date defined by</span>
+        <span className="mb-2 block text-xs text-[var(--color-muted)]">
+          In Vendor Planning, who enters the planned date against the system planned window: the vendor (the PIC then
+          approves it or sends it back) or the PIC (no approval needed).
+        </span>
+        <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Planned date defined by">
+          {(['Vendor', 'PIC'] as const).map((r) => {
+            const current = draft.plannedDateBy ?? (draft.flow?.steps?.[0]?.role === 'Vendor' ? 'Vendor' : 'PIC')
+            return (
+              <label key={r} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-1.5 text-sm ${current === r ? 'border-[var(--color-primary)] bg-white font-medium' : 'border-[var(--color-border)] bg-white'}`}>
+                <input type="radio" name="plannedDateBy" checked={current === r} onChange={() => onChange({ plannedDateBy: r })} />
+                {r === 'Vendor' ? 'Vendor (PIC approves)' : 'PIC'}
+              </label>
+            )
+          })}
+        </div>
+      </div>
       <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">
         <label className="flex items-start gap-3 cursor-pointer">
           <input
